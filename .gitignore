@@ -10,3 +10,6 @@ adaptive-sandwich.code-workspace
 lifejacket.egg-info
 .pytest_cache
 deploy.sh
+
+# Outputs of examples/two_cohort/two_cohort_example.py
+examples/two_cohort/output/

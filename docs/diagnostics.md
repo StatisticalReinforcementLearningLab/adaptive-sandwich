@@ -231,7 +231,8 @@ from `0` to `1`, and at each step iterates the chord-Newton update
 step's `d`, starting the whole path from the linear solution `delta_j`) for up to
 `config.nonlinear_solver_max_iterations` (default `50`) iterations or until the residual, relative
 to `||s_j||`, is below `config.nonlinear_solver_tolerance` (default `1e-5` -- see the comment on
-that field for why it isn't tighter). It never re-differentiates `g_tilde`; the Jacobian is always
+that field for why it isn't tighter), or below the absolute floating-point floor described below,
+whichever is larger. It never re-differentiates `g_tilde`; the Jacobian is always
 the same `B_hat` factorization, which is what makes hundreds of directions computationally
 tractable. Reports per direction: `converged`, `nonfinite_encountered` (left the valid domain),
 `final_residual_norm`, `num_iterations`, `aborted`/`abort_reason` (the divergence abort below),
@@ -252,6 +253,35 @@ step is failed on exactly the same control-flow path an exhausted budget takes, 
 solve is *observationally identical* to an exhausted one for both callers -- see "What the
 re-solve checks cost" below for the defaults, the measured margins behind them, and the one
 metric the abort does move (`domain_failure_fraction`).
+
+**The floating-point floor under the tolerance.** A tolerance relative to `||s_j||` can ask for a
+residual that float32 cannot deliver. `g_tilde` is evaluated at `eta_hat + d` rounded to float32,
+so the residual carries `B_hat` times that rounding (up to half a unit in the last place of each
+coordinate of `eta_hat`) plus `g_tilde`'s own arithmetic noise, and neither shrinks with `s_j`. A
+draw with a small `||s_j||` therefore stalled at that floor and was counted as a root failure,
+although its iterate was as accurate as float32 allows. Because `||s_j||` shrinks like
+`1/sqrt(n)` while the floor does not, larger studies lost more draws this way. On
+`examples/two_cohort` at `n = 5,000`, one to three percent of bootstrap draws failed for this
+reason alone, which was enough to make the verdict NOT CERTIFIED or INVALID in 89 of 100 simulated
+deployments, against 7 of the same 100 in float64.
+
+`measure_resolve_noise_floor` now measures the floor once per suite run, as the larger of the
+rounding bound `sum_j (ulp(eta_hat_j) / 2) * ||B_hat[:, j]||` and the largest of eight probe
+residuals `||g_tilde(eta_hat + e) - g0 - B_hat e||`, with `e` at `1e-4` standard errors and formed
+with the solver's own arithmetic. Both re-solve checks then accept a continuation step once its
+residual is below `max(nonlinear_solver_tolerance * ||s_j||, nonlinear_solver_noise_floor_factor *
+floor)`. The factor defaults to `2.0`, which leaves room for the arithmetic noise on top of the
+rounding and for an `eta_hat + d` in a binade with twice the spacing. The absolute term is capped
+so that a residual of its size cannot move any target by more than
+`config.nonlinear_solver_noise_floor_max_se` (default `0.01`, the same allowance
+`root_error_tolerance_se` gives the estimate itself) of its standard error, to first order and in
+the worst direction. When the cap binds, the check warns and suggests rerunning with
+`JAX_ENABLE_X64=1`. The divergence abort's guard scales with the same effective tolerance. A solve
+whose relative tolerance already sits above the floor runs exactly as before. In float64 the floor
+is about `1e-8` of a typical draw's perturbation, so it practically never binds, and on the
+two-cohort example float64 results are unchanged bit for bit. In float32 on that example at
+`n = 5,000`, each of the 100 deployments now gets the verdict float64 gives it. Set
+`nonlinear_solver_noise_floor_factor=0` to restore the relative test alone.
 
 Aggregated across **converged** directions only (a non-converged continuation's last iterate is
 solver debris, not an "exact" measurement -- the ADS-142 calibration experiment observed such
@@ -304,6 +334,9 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   counts how many of the non-converged solves were stopped by the divergence abort rather than by
   exhausting their iteration budget. All four are described under "What the re-solve checks cost"
   below; every fraction above is computed against `num_trials`, i.e. against what was run.
+  `resolve_noise_floor` reports the floating-point floor the solves were held to (see above) and
+  `num_noise_floor_accepted_trials` how many converged solves needed it, that is, how many the
+  relative tolerance alone would have counted as root failures.
 
 **Status logic** (precedence matters). First, **confirmed fragility fails outright**: when the
 failure fraction's one-sided Clopper-Pearson *lower* bound (`clopper_pearson_lower_bound`, at
@@ -389,9 +422,10 @@ target still fires. `mean_shift_se` is the same statistic, on the same complete-
 sub-ensemble and against the same banded-with-floor threshold, as in the exact check above.
 
 Ensemble accounting is the same as the exact check's -- `num_trials` (executed) against
-`num_planned_trials`, `early_stopped`/`early_stop_reason`, `num_divergence_aborted_trials` --
-plus two of its own: `num_draws_executed` (distinct multiplier draws actually re-solved, against
-the planned `num_draws`) and `resolve_batch_width` (`0` when the serial reference solver produced
+`num_planned_trials`, `early_stopped`/`early_stop_reason`, `num_divergence_aborted_trials`,
+`resolve_noise_floor` and `num_noise_floor_accepted_trials` -- plus two of its own:
+`num_draws_executed` (distinct multiplier draws actually re-solved, against the planned
+`num_draws`) and `resolve_batch_width` (`0` when the serial reference solver produced
 the whole ensemble, otherwise the pinned lockstep batch width the batched driver ran at -- if it
 fell back to the serial solver partway, this still names that width and a warning says so; see
 section 3c).

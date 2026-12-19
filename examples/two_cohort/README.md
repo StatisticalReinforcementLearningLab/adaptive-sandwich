@@ -82,36 +82,55 @@ cluster for grids of that size. Most of the time goes to
 lifejacket's per-subject preparation of the inference function's arguments, which grows faster
 than linearly in `n`.
 
-### Diagnostics and float32
+### Diagnostics
 
-lifejacket runs in JAX's default float32. In the walkthrough deployment the diagnostic suite
-returns NOT CERTIFIED: the local nonlinearity screen warns (0.36 SE against a 0.1 SE rule of
-thumb), which triggers the multiplier bootstrap, and 3 of its 200 re-solves do not reach the
-solver's relative tolerance of `1e-5`. With `JAX_ENABLE_X64=1 uv run python
-examples/two_cohort/two_cohort_example.py single` all 200 re-solves converge and the verdict is
-CERTIFIED (basis: bootstrap). The estimating equations here have a unique root for every
-bootstrap draw, so the failures appear to be a float32 precision artifact.
+In the walkthrough deployment the local nonlinearity screen warns (0.36 SE against a 0.1 SE rule
+of thumb), which triggers the multiplier bootstrap. All 200 of its re-solves converge, its
+standard error agrees with the adjusted sandwich's (ratio 0.93, inside the expected range of
+0.86 to 1.14), and the verdict is CERTIFIED (basis: bootstrap).
 
-The artifact is common. With `--diagnostics` the study CSV gains a `diagnostic_verdict` column;
-for the first 100 deployments with `rho = 0.1` and `n = 5,000`:
+That verdict needs a lifejacket that accepts a bootstrap re-solve at the float32 noise floor
+(`nonlinear_solver_noise_floor_factor` in `lifejacket/diagnostics.py`). Earlier versions counted
+a re-solve as failed unless its residual fell below `1e-5` times the draw's perturbation, which
+float32 rounding cannot deliver for a draw with a small perturbation. In the walkthrough, 3 of
+the 200 re-solves failed that way and the verdict was NOT CERTIFIED.
 
-| condition | precision | CERTIFIED or CONSERVATIVE | NOT CERTIFIED | INVALID |
-|---|---|---:|---:|---:|
-| adaptive | float32 (default) | 11 | 33 | 56 |
-| adaptive | float64 (`JAX_ENABLE_X64=1`) | 93 | 0 | 7 |
-| oracle | float32 (default) | 100 | 0 | 0 |
+With `--diagnostics` the study CSV gains a `diagnostic_verdict` column. For the first 100
+deployments with `rho = 0.1` and `n = 5,000`, and the first 200 with `n = 1,000`:
 
-The estimates and variances agree between the two precisions to a few parts per million. In the
-float32 runs inspected, the flagged verdicts came from 1 to 3% of the 200 bootstrap re-solves
-not converging. Two of the 7 float64 INVALID deployments are clipped, and an unclipped one
-inspected failed the bootstrap/sandwich standard-error ratio bound. At `n = 1,000` (float32,
-first 200 deployments), 47% were CERTIFIED or CONSERVATIVE and 45% INVALID, in the runs
-inspected through the bootstrap mean-shift criterion, which detects the curvature bias of
-`theta_hat`; it fired in float64 too in the one run rechecked. The command, with or without
-`JAX_ENABLE_X64=1`:
+| condition | n | lifejacket | precision | CERTIFIED | CONSERVATIVE | NOT CERTIFIED | INVALID |
+|---|---:|---|---|---:|---:|---:|---:|
+| learned | 5,000 | before the fix | float32 (default) | 8 | 3 | 33 | 56 |
+| learned | 5,000 | before the fix | float64 (`JAX_ENABLE_X64=1`) | 83 | 10 | 0 | 7 |
+| learned | 5,000 | with the fix | float32 (default) | 83 | 10 | 0 | 7 |
+| learned | 5,000 | with the fix | float64 (`JAX_ENABLE_X64=1`) | 83 | 10 | 0 | 7 |
+| oracle | 5,000 | either | float32 (default) | 100 | 0 | 0 | 0 |
+| learned | 1,000 | before the fix | float32 (default) | 81 | 13 | 16 | 90 |
+| learned | 1,000 | with the fix | float32 (default) | 95 | 16 | 0 | 89 |
+
+With the fix, float32 gives the float64 verdict in each of the 100 deployments at `n = 5,000`.
+The fix does not touch the estimates or variances, which agree between the two precisions to a
+few parts per million. The remaining INVALID verdicts are findings about the estimator, not
+precision artifacts. Every re-solve converged in all of them, and each failed the multiplier
+bootstrap on one of its two statistical criteria:
+
+* At `n = 5,000`, five of the 7 fail the mean-shift criterion, which detects the curvature bias
+  of `theta_hat` (shifts of 0.105 to 0.226 SE against 0.1), and two fail the upper bound on the
+  bootstrap/sandwich standard-error ratio (1.17 and 1.19 against 1.14). Two of the 7 are clipped
+  deployments.
+* At `n = 1,000`, all 89 fail the mean-shift criterion (shifts of 0.10 to 0.34 SE), and 15 of
+  them also fall outside the standard-error ratio range. 28% of the INVALID deployments are
+  clipped, against 13% of the CERTIFIED ones.
+
+At `n = 1,000` the verdict tracks coverage: the adjusted interval covered `theta*` in 97.9% of
+the 95 CERTIFIED deployments, 93.8% of the 16 CONSERVATIVE ones and 89.9% of the 89 INVALID
+ones. The commands (prefix `JAX_ENABLE_X64=1` for float64):
 
     uv run python examples/two_cohort/two_cohort_example.py study --diagnostics --ns 5000 \
         --rhos 0.1 --reps 100 --results examples/two_cohort/output/study_diagnostics.csv
+    uv run python examples/two_cohort/two_cohort_example.py study --diagnostics --ns 1000 \
+        --rhos 0.1 --regimes adaptive --reps 200 \
+        --results examples/two_cohort/output/study_diagnostics.csv
 
 ## Results
 

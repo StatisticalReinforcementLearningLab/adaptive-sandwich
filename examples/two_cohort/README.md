@@ -30,7 +30,7 @@ the first term. At `rho = 0.1` the standard 95% interval therefore covers `theta
 
 The *oracle* condition treats cohort 2 with the fixed policy `1/2 + X / 4` instead. It has the
 same target, the standard sandwich is correct there, and lifejacket's adjusted sandwich equals
-it exactly. For a given replication both conditions use the same random numbers.
+it up to rounding error. For a given replication both conditions use the same random numbers.
 
 ## Reproducing the article's results
 
@@ -41,7 +41,7 @@ Run everything from the repository root after `uv sync`. Each command writes to
 |---|---|---|
 | Exact asymptotic quantities (Table "Exact asymptotic quantities") | `uv run python examples/two_cohort/two_cohort_example.py exact` | seconds |
 | The walkthrough: DataFrame excerpt, argument dictionaries, lifejacket's output and diagnostics, joint bread | `uv run python examples/two_cohort/two_cohort_example.py single` | about 25 s |
-| Repeated deployments (Table "Repeated deployments") | `uv run python examples/two_cohort/two_cohort_example.py study --ns 1000,5000 --reps 1000` then `uv run python examples/two_cohort/two_cohort_example.py summarize --latex` | about 3 h with 6 workers |
+| Repeated deployments (Table "Repeated deployments") | `uv run python examples/two_cohort/two_cohort_example.py study --ns 1000,5000 --reps 1000` then `uv run python examples/two_cohort/two_cohort_example.py summarize --latex` | about 25 CPU-hours: 4 h with 6 workers |
 | Closed-form check over a larger grid (quoted in the text) | `uv run python examples/two_cohort/two_cohort_example.py study --backend closed_form --ns 1000,5000,10000,50000,100000 --reps 10000 --results examples/two_cohort/output/study_closed_form.csv` then `uv run python examples/two_cohort/two_cohort_example.py summarize --results examples/two_cohort/output/study_closed_form.csv` | about 5 min |
 
 `single` defaults to the walkthrough's deployment (`--n 5000 --rho 0.1 --regime adaptive
@@ -63,17 +63,22 @@ to
 
 where `B_theta_beta` is the coupling entry of the joint bread and `-B_theta_beta / B_theta_theta`
 estimates `d theta* / d beta`. The lifejacket backend records both, and `summarize` reports the
-largest relative difference between them (`max_rel_diff_closed_form`); it is below `1e-6`, the
-float32 precision lifejacket computes in. The closed-form backend is thousands of times faster,
+largest relative difference between them (`max_rel_diff_closed_form`); in the article's runs it
+is at most `4e-6`, consistent with the float32 arithmetic lifejacket uses. The two backends
+simulate identical deployments for the same seed, `n`, `rho` and replication, so the first 1,000
+replications of the closed-form study are the deployments of the lifejacket study. The
+closed-form backend is thousands of times faster,
 which makes 10,000 replications for every `n` up to 100,000 practical. (Its `seconds` column
 times only the bookkeeping after the closed-form computation, so ignore it.)
 
 ### Runtime
 
-With the lifejacket backend one deployment takes about 1 s at `n = 1,000`, 6 to 10 s at
-`n = 5,000` (depending on load), and about 1 min at `n = 50,000`, on a recent laptop. The
-closed-form grid above, 10,000 replications for every `n` up to 100,000, would take months of
-CPU time with this backend; use a cluster for grids of that size. Most of the time goes to
+With the lifejacket backend one deployment takes about 1 s at `n = 1,000`, 6 s at `n = 5,000`
+and about 1 min at `n = 50,000` on an idle 8-core Apple M2 laptop. With every core busy, as in
+a parallel study, it takes about twice as long: in the article's study the median was 2.4 s at
+`n = 1,000` and 11.5 s at `n = 5,000`, 25 CPU-hours in all. The closed-form grid above, 10,000
+replications for every `n` up to 100,000, would take months of CPU time with this backend; use a
+cluster for grids of that size. Most of the time goes to
 lifejacket's per-subject preparation of the inference function's arguments, which grows faster
 than linearly in `n`.
 
@@ -87,14 +92,63 @@ examples/two_cohort/two_cohort_example.py single` all 200 re-solves converge and
 CERTIFIED (basis: bootstrap). The estimating equations here have a unique root for every
 bootstrap draw, so the failures appear to be a float32 precision artifact.
 
+The artifact is common. With `--diagnostics` the study CSV gains a `diagnostic_verdict` column;
+for the first 100 deployments with `rho = 0.1` and `n = 5,000`:
+
+| condition | precision | CERTIFIED or CONSERVATIVE | NOT CERTIFIED | INVALID |
+|---|---|---:|---:|---:|
+| adaptive | float32 (default) | 11 | 33 | 56 |
+| adaptive | float64 (`JAX_ENABLE_X64=1`) | 93 | 0 | 7 |
+| oracle | float32 (default) | 100 | 0 | 0 |
+
+The estimates and variances agree between the two precisions to a few parts per million. In the
+float32 runs inspected, the flagged verdicts came from 1 to 3% of the 200 bootstrap re-solves
+not converging. Two of the 7 float64 INVALID deployments are clipped, and an unclipped one
+inspected failed the bootstrap/sandwich standard-error ratio bound. At `n = 1,000` (float32,
+first 200 deployments), 47% were CERTIFIED or CONSERVATIVE and 45% INVALID, in the runs
+inspected through the bootstrap mean-shift criterion, which detects the curvature bias of
+`theta_hat`; it fired in float64 too in the one run rechecked. The command, with or without
+`JAX_ENABLE_X64=1`:
+
+    uv run python examples/two_cohort/two_cohort_example.py study --diagnostics --ns 5000 \
+        --rhos 0.1 --reps 100 --results examples/two_cohort/output/study_diagnostics.csv
+
 ## Results
+
+In both tables coverage is of nominal 95% Wald intervals for `theta* = 72/55`. "SE/SD" is the
+square root of the mean variance estimate over the empirical standard deviation of `theta_hat`.
+"clipped" is the fraction of deployments with `|beta_hat| >= 0.4`; clipping does not affect the
+oracle policy. The condition the script calls `adaptive` is the article's learned policy.
+
+### lifejacket backend: 1,000 replications per row (the article's table)
+
+These are the first 1,000 deployments of the matching rows of the closed-form table below. The
+Monte Carlo standard error is about 0.7 percentage points for coverage and about 0.02 for SE/SD.
+"limit" is the limiting coverage of the standard interval as `n` grows (Table "Exact asymptotic
+quantities" in the article).
+
+| condition | rho | n | coverage adjusted | coverage standard | limit | SE/SD adjusted | SE/SD standard | bias | clipped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| adaptive | 0.10 | 1,000 | 95.0% | 93.4% | 92.8% | 1.010 | 0.931 | -0.0055 | 16.6% |
+| adaptive | 0.10 | 5,000 | 94.8% | 92.3% | 92.8% | 1.009 | 0.909 | -0.0045 | 2.8% |
+| adaptive | 0.25 | 1,000 | 96.1% | 95.2% | 94.3% | 1.047 | 1.008 | -0.0036 | 8.8% |
+| adaptive | 0.25 | 5,000 | 95.5% | 94.7% | 94.3% | 1.003 | 0.969 | -0.0003 | 0.1% |
+| adaptive | 0.50 | 1,000 | 94.9% | 94.6% | 94.8% | 1.000 | 0.986 | -0.0008 | 2.5% |
+| adaptive | 0.50 | 5,000 | 95.5% | 95.1% | 94.8% | 1.013 | 1.001 | -0.0010 | 0.0% |
+| oracle | 0.10 | 1,000 | 96.3% | 96.3% | 95.0% | 1.014 | 1.014 | +0.0014 | - |
+| oracle | 0.10 | 5,000 | 95.0% | 95.0% | 95.0% | 1.004 | 1.004 | -0.0011 | - |
+| oracle | 0.25 | 1,000 | 95.5% | 95.5% | 95.0% | 1.038 | 1.038 | +0.0017 | - |
+| oracle | 0.25 | 5,000 | 95.4% | 95.4% | 95.0% | 1.011 | 1.011 | +0.0014 | - |
+| oracle | 0.50 | 1,000 | 94.2% | 94.2% | 95.0% | 0.989 | 0.989 | +0.0037 | - |
+| oracle | 0.50 | 5,000 | 95.3% | 95.3% | 95.0% | 1.017 | 1.017 | -0.0009 | - |
+
+The adjusted variance is never smaller than the standard one here, so the adjusted interval
+always contains the standard interval. In the oracle condition the two variances agree to within
+`7e-7` (relative) in every deployment.
 
 ### Closed-form backend: 10,000 replications per row
 
-Coverage is of nominal 95% Wald intervals for `theta* = 72/55`; its Monte Carlo standard error
-is about 0.2 percentage points. "SE/SD" is the square root of the mean variance estimate over the
-empirical standard deviation of `theta_hat`. "clipped" is the fraction of deployments with
-`|beta_hat| >= 0.4`.
+The Monte Carlo standard error is about 0.2 percentage points for coverage.
 
 | condition | rho | n | coverage adjusted | coverage standard | SE/SD adjusted | SE/SD standard | bias | clipped |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -132,4 +186,8 @@ empirical standard deviation of `theta_hat`. "clipped" is the fraction of deploy
 The negative bias at `rho = 0.1` comes from the curvature of `theta*(beta)`: to second order
 it is `(1/2) theta*''(1/4) Var(beta_hat) = -1.73 / (rho n)`.
 
-<!-- LIFEJACKET-RESULTS -->
+Clipping matters at `n = 1,000` when `rho` is small. In a clipped deployment the adjustment is
+zero, because the derivative of the clip is zero there, yet `theta_hat` estimates
+`theta*(0.4) = 1.261` rather than `theta* = 1.309`. With `rho = 0.1` and `n = 1,000`, the
+adjusted interval covers in 90.9% of the clipped deployments and in 96.0% of the others; the
+overall 95.0% is partly these two departures offsetting each other.

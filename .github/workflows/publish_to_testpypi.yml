@@ -1,6 +1,8 @@
 name: Publish Python 🐍 distribution 📦 to TestPyPI
 
 # Does not run automatically; trigger manually
+on:
+  workflow_dispatch:
 
 jobs:
   build:

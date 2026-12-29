@@ -1,6 +1,7 @@
 import dataclasses
 import math
 import pickle
+import statistics
 
 import jax.numpy as jnp
 import numpy as np
@@ -1061,9 +1062,12 @@ def test_exact_check_fails_on_curvature_induced_mean_shift():
     assert result.metrics["mean_shift_threshold"] == pytest.approx(
         d.DiagnosticConfig().mean_shift_tolerance_se
     )
-    # The mean-shift gate is the SOLE driver, which is what routes this to NOT_CERTIFIED
-    # rather than INVALID -- the reported variance was not impeached.
-    assert result.metrics["failure_drivers"] == ["mean_shift"]
+    # Only LOCATION gates drove the failure -- the mean shift and the tail coverage, which on a
+    # displacement this close to rigid measure the same thing -- and that is what routes this to
+    # NOT_CERTIFIED rather than INVALID: the reported variance was not impeached.
+    assert "mean_shift" in result.metrics["failure_drivers"]
+    assert set(result.metrics["failure_drivers"]) <= d._LOCATION_DRIVERS
+    assert d._is_location_only(result)
     # The SE-ratio gate is NOT what failed here: the ratio sits inside its own null band.
     band_lo, band_hi = result.metrics["se_ratio_null_band"]
     assert band_lo < min(result.metrics["se_ratios"])
@@ -2786,14 +2790,54 @@ def _narrow_bump_map(w, curvature, width):
     return g_tilde
 
 
-def test_exact_check_warns_rather_than_fails_on_a_moderate_mean_shift():
+def _without_the_tail_coverage_gate(monkeypatch):
+    """
+    Switch off the tail-coverage gate, for tests of the MEAN-SHIFT gate alone. A displacement
+    that moves the average re-solve 0.3-0.5 SE cannot be built so that it leaves the tails in
+    place: the estimating function must vanish at the estimate, so the root of the unperturbed
+    problem stays put, and the chord solver needs the map's slope within (0, 2), so the
+    displacement can only rise away from that root gradually -- which leaves the tails displaced
+    MORE than the average. The narrow bump, for one, moves its tails ~0.55 SE to the average's
+    ~0.38 and fails the tail-coverage gate outright
+    (test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks).
+    """
+    monkeypatch.setattr(d, "_wald_coverage_levels", lambda config: (0.0, 0.0))
+
+
+def _tail_bends_map(w, depth):
+    """
+    g(eta) = eta - depth*w*[exp(-(eta/w - 2)^2/0.72) + exp(-(eta/w + 2)^2/0.72)]: two bends about
+    0.6 SE wide, confined to +/-2 SE -- the shape PR #79's re-review of 992e9ad used to show what
+    both location gates missed. Near s = +/-2 SE the roots are pushed the same way by ~depth SE,
+    so both tail quantiles move together (outward at the top, inward at the bottom) while the
+    average moves only ~0.24*depth SE and the spread barely changes. At depth 0.5 a 95% Wald
+    interval covers ~92.3%, yet the mean shift (~0.12 SE) sits far under its 0.30 warn floor.
+    Monotone while depth < 0.99; the constant makes it vanish at the estimate.
+    """
+    offset = 2.0 * math.exp(-4.0 / 0.72)
+
+    def g_tilde(eta):
+        x = eta / w
+        return eta - depth * w * (
+            jnp.exp(-((x - 2.0) ** 2) / 0.72)
+            + jnp.exp(-((x + 2.0) ** 2) / 0.72)
+            - offset
+        )
+
+    return g_tilde
+
+
+def test_exact_check_warns_rather_than_fails_on_a_moderate_mean_shift(monkeypatch):
     # ~0.39 SE: past the warn floor (0.30, ~1 coverage point) and under the failing one
     # (0.50, ~3 points). The old single floor made this identical to a 5-SE displacement.
     #
     # Run at the DEFAULT quantile tolerance, on the narrow bump (which displaces the roots
     # without widening them). This test used to switch the quantile gate off with 1e6, which
     # hid that the gate failed every such run as a variance finding: both tails move ~0.55 SE
-    # together, far past the 0.10 tolerance, while their width barely changes.
+    # together, far past the 0.10 tolerance, while their width barely changes. That same tail
+    # displacement fails the tail-coverage gate, which is switched off here so the mean-shift
+    # tiers are what is tested.
+    _without_the_tail_coverage_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     result = _run_scalar_exact_check(
@@ -2824,10 +2868,11 @@ def test_exact_check_warns_rather_than_fails_on_a_moderate_mean_shift():
     assert 0.93 < result.metrics["mean_shift_worst_contrast_wald_coverage"] < 0.95
 
 
-def test_multiplier_bootstrap_warns_on_a_location_only_mean_shift():
-    # The narrow bump keeps the SE ratio inside its band, so the mean shift is the only thing
-    # the bootstrap has to say -- a WARNING, and one that must NOT read as the calibrated
-    # "variance inflated" CONSERVATIVE signal.
+def test_multiplier_bootstrap_warns_on_a_location_only_mean_shift(monkeypatch):
+    # The narrow bump keeps the SE ratio inside its band, so with the tail-coverage gate off
+    # the mean shift is the only thing the bootstrap has to say -- a WARNING, and one that must
+    # NOT read as the calibrated "variance inflated" CONSERVATIVE signal.
+    _without_the_tail_coverage_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     result = _run_scalar_bootstrap(
@@ -3065,7 +3110,9 @@ def _resolve_check(
     # spread gate fired. Pass False to model an unhealthy solver or an unevaluable band, which
     # record no driver at all.
     if variance_confirmed is None:
-        variance_confirmed = not (set(drivers) | set(warning_drivers)) - {"mean_shift"}
+        variance_confirmed = (
+            not (set(drivers) | set(warning_drivers)) - d._LOCATION_DRIVERS
+        )
     return _cr(
         name,
         status,
@@ -3351,6 +3398,12 @@ def _report_with_verdict(check_results, input_check_results=None, tolerances_use
     return report
 
 
+def _next_step_text(report):
+    # The block is wrapped with a hanging indent; read it back as single-spaced prose so a
+    # phrase is found wherever the wrap fell.
+    return " ".join(" ".join(d._verdict_next_step_lines(report)).split())
+
+
 def _warn_tier(
     name="multiplier_bootstrap", status=CheckStatuses.WARNING, shift=0.4, **kwargs
 ):
@@ -3363,18 +3416,12 @@ def _fail_tier(name="multiplier_bootstrap", **kwargs):
     return _resolve_check(name, CheckStatuses.FAILED, ["mean_shift"], **kwargs)
 
 
-def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
-    monkeypatch,
-):
-    # The warn-tier fixture of test_multiplier_bootstrap_warns_on_a_location_only_mean_shift,
-    # with 3 of its 200 re-solves reported non-converged -- the float32 failure rate behind the
-    # two-cohort walkthrough's NOT CERTIFIED. 1.5% against the 1% target makes the bootstrap
-    # INDETERMINATE, and the summary used to print "the reported VARIANCE was confirmed ... a
-    # 95% Wald interval centred on this estimate is usable" directly under "NOT CERTIFIED --
-    # DO NOT REPORT the adjusted sandwich variance as validated".
+def _fail_the_first_resolves(monkeypatch, count):
+    """Report the first `count` re-solves (batched or serial) as non-converged, leaving their
+    values and every later re-solve untouched."""
     real_batched = d.solve_exact_perturbations_batched
     real_serial = d.solve_exact_perturbation
-    still_to_fail = [3]
+    still_to_fail = [count]
 
     def _fail_the_first_few(row):
         if still_to_fail[0] > 0:
@@ -3395,6 +3442,20 @@ def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
         lambda *args, **kwargs: _fail_the_first_few(real_serial(*args, **kwargs)),
     )
 
+
+def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
+    monkeypatch,
+):
+    # The warn-tier fixture of test_multiplier_bootstrap_warns_on_a_location_only_mean_shift,
+    # with 3 of its 200 re-solves reported non-converged -- the float32 failure rate behind the
+    # two-cohort walkthrough's NOT CERTIFIED. 1.5% against the 1% target makes the bootstrap
+    # INDETERMINATE, and the summary used to print "the reported VARIANCE was confirmed ... a
+    # 95% Wald interval centred on this estimate is usable" directly under "NOT CERTIFIED --
+    # DO NOT REPORT the adjusted sandwich variance as validated". (The tail-coverage gate is off
+    # because it fails this fixture outright; that case is
+    # test_a_location_failure_on_an_unhealthy_bootstrap_gets_no_next_step.)
+    _without_the_tail_coverage_gate(monkeypatch)
+    _fail_the_first_resolves(monkeypatch, 3)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     result = _run_scalar_bootstrap(
@@ -3422,7 +3483,10 @@ def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
     assert "is usable" not in summary
 
 
-def test_both_resolve_checks_record_whether_they_confirmed_the_variance():
+def test_both_resolve_checks_record_whether_they_confirmed_the_variance(monkeypatch):
+    # The warn-tier mean shift with the tail-coverage gate off, as in
+    # test_multiplier_bootstrap_warns_on_a_location_only_mean_shift.
+    _without_the_tail_coverage_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     bootstrap = _run_scalar_bootstrap(
@@ -3664,14 +3728,15 @@ def test_reports_without_the_variance_confirmed_flag_fall_back_to_the_status():
 
 
 def test_the_verdict_key_places_a_location_only_failure_under_not_certified():
-    # A location-only failure shows a [fail] mean-shift row under a NOT CERTIFIED verdict. The key
-    # said NOT CERTIFIED meant "nothing measured a problem" and INVALID meant "one of the [fail]
-    # criteria above", so it contradicted the rows it was explaining.
+    # A location-only failure shows a [fail] mean-shift or tail-coverage row under a NOT
+    # CERTIFIED verdict. The key said NOT CERTIFIED meant "nothing measured a problem" and
+    # INVALID meant "one of the [fail] criteria above", so it contradicted the rows it was
+    # explaining.
     not_certified = d._VERDICT_KEY_CAUSES[DiagnosticVerdicts.NOT_CERTIFIED]
     invalid = d._VERDICT_KEY_CAUSES[DiagnosticVerdicts.INVALID]
     assert "nothing measured a problem," not in not_certified
-    assert "mean shift" in not_certified
-    assert "other than a mean shift on its own" in invalid
+    assert "mean shift or tail coverage" in not_certified
+    assert "mean shift or tail coverage on their own" in invalid
 
 
 # ---------------------------------------------------------------------------
@@ -3707,11 +3772,13 @@ def test_tail_quantile_shifts_split_a_displacement_from_a_width_change():
 
 
 def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks():
-    # The narrow bump displaces every root by nearly the same amount. The bootstrap has always
-    # read that as a mean-shift warning; the exact check, on the same estimating function and
-    # at its default quantile tolerance, failed it as a variance finding because both tails
-    # moved ~0.55 SE -- so turning on compute_exact_nonlinear_roots turned CERTIFIED into
-    # INVALID.
+    # The narrow bump moves the tails ~0.55 SE together. The exact check, at its default
+    # quantile tolerance, used to fail that as a VARIANCE finding -- so turning on
+    # compute_exact_nonlinear_roots turned the bootstrap's CERTIFIED into INVALID. Both checks
+    # must read it as a LOCATION finding, and with the tail-coverage gate they now agree on its
+    # size: a 95% Wald interval covers ~91.5% here, under the 92.1% failing level, although the
+    # average re-solve moved only ~0.38 SE (warn tier). Before that gate, both certified it with
+    # a caveat promising ~93%.
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     gmap = _narrow_bump_map(w, 0.55, 0.5)
@@ -3734,21 +3801,34 @@ def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks():
         ),
     )
     for result in (bootstrap, exact):
-        assert result.status == CheckStatuses.WARNING
-        assert result.metrics["failure_drivers"] == []
+        assert result.status == CheckStatuses.FAILED
+        assert result.metrics["failure_drivers"] == ["wald_coverage"]
         assert result.metrics["warning_drivers"] == ["mean_shift"]
+        assert d._is_location_only(result)
+        assert result.metrics["variance_confirmed"] is True
+        assert result.metrics["wald_coverage_worst"] == pytest.approx(0.915, abs=0.005)
 
     report = _report_with_verdict(
         {"multiplier_bootstrap": bootstrap, "exact_nonlinear_perturbation": exact}
     )
-    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
+    text = _next_step_text(report)
+    assert text.startswith("NEXT STEP")
+    assert "is not supported as-is" in text and "tails sitting off centre" in text
+    # Both checks failed at the same tier, so the one leaving the interval less coverage is
+    # quoted.
+    worst = min(r.metrics["wald_coverage_worst"] for r in (bootstrap, exact))
+    assert f"cover about {worst:.1%}" in text
+    # The mean shift's "an individual target's interval at least that" is the promise a
+    # tail-coverage finding contradicts, so it is not made here.
+    assert "at least that" not in text
 
     # The summary row says where the displacement went instead of silently dropping it.
     (row,) = [
         c for c in exact.criteria if "quantile_shift_tolerance_se" in c.description
     ]
     assert row.ok is True
-    assert "judged by the mean-shift row" in row.value
+    assert "judged by the mean-shift and tail-coverage rows" in row.value
 
 
 def test_the_quantile_gate_still_fails_a_tail_width_change():
@@ -3776,3 +3856,246 @@ def test_the_quantile_gate_still_fails_a_tail_width_change():
     assert not d._is_location_only(exact)
     report = _report_with_verdict({"exact_nonlinear_perturbation": exact})
     assert report.verdict == DiagnosticVerdicts.INVALID
+
+
+# ---------------------------------------------------------------------------
+# 26. REGRESSION (PR #79, Copilot re-review of 992e9ad): both location gates missed a
+#     displacement confined to the TAILS. The mean-shift gate converts the AVERAGE re-solve into
+#     coverage as if the whole distribution had moved rigidly, and the quantile gate now judges
+#     only the tails' width, so two bends near +/-2 SE that cost a 95% Wald interval ~2.7 points
+#     of coverage moved the average 0.12 SE, left the width alone, and passed every gate. The
+#     tail-coverage gate reads the coverage itself, matching the re-solved draws to the
+#     linearized ones quantile by quantile.
+# ---------------------------------------------------------------------------
+
+
+def _paired_normal_quantiles(num_pairs):
+    # A deterministic stand-in for a large paired +/- linear ensemble: the standard normal
+    # quantiles at the midpoints of num_pairs equal-probability bins on each side. Readings on
+    # it can be compared with closed-form coverages without Monte Carlo noise.
+    normal = statistics.NormalDist()
+    half = np.array(
+        [normal.inv_cdf(0.5 + (i + 0.5) / (2 * num_pairs)) for i in range(num_pairs)]
+    )
+    return np.concatenate([half, -half])
+
+
+def _reviewers_tail_bends(x):
+    # The re-review's example, as a map from linearized to re-solved draws in SE units: both
+    # 2.5%/97.5% points move ~0.59 SE the same way, the average moves 0.14 SE, the spread ~2%.
+    return x + 0.6 * (
+        np.exp(-((x - 2.0) ** 2) / 0.72)
+        + np.exp(-((x + 2.0) ** 2) / 0.72)
+        - 2.0 * np.exp(-4.0 / 0.72)
+    )
+
+
+@pytest.mark.parametrize("num_pairs", [15, 100])
+@pytest.mark.parametrize(
+    "distortion",
+    [
+        pytest.param(lambda x: x, id="undistorted"),
+        pytest.param(lambda x: 1.3 * x, id="wider"),
+        pytest.param(lambda x: 0.8 * x, id="narrower"),
+        pytest.param(lambda x: x + 0.05 * x**3, id="odd cubic"),
+        pytest.param(np.arcsinh, id="asinh"),
+    ],
+)
+def test_implied_wald_coverage_is_exactly_nominal_under_a_symmetric_distortion(
+    distortion, num_pairs
+):
+    # A change of spread is the SE-ratio band's business and a symmetric bend the quantile
+    # gate's, so neither may move this reading -- at any ensemble size, which is why the gate
+    # needs no null band: its Monte Carlo noise scales with the distortion it measures.
+    rng = np.random.default_rng(num_pairs)
+    half = rng.standard_normal(num_pairs)
+    linear = 2.0 * np.concatenate([half, -half])
+    resolved = 2.0 * distortion(linear / 2.0)
+    assert d._implied_wald_coverage(linear, resolved, 2.0) == pytest.approx(
+        0.95, abs=1e-12
+    )
+
+
+@pytest.mark.parametrize("shift", [0.1, 0.3, 0.5, -0.4])
+def test_implied_wald_coverage_of_a_rigid_shift_is_the_mean_shift_formula(shift):
+    # On the one shape the mean-shift formula assumes, the two gates agree exactly -- which is
+    # what lets this gate's levels be read off the mean-shift floors. Any sample will do: no
+    # symmetry is needed for a rigid shift.
+    rng = np.random.default_rng(1)
+    linear = 2.0 * rng.standard_normal(30)
+    coverage = d._implied_wald_coverage(linear, linear + 2.0 * shift, 2.0)
+    assert coverage == pytest.approx(d.wald_coverage_at_bias(shift), abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("distortion", "true_coverage", "tier"),
+    [
+        # True coverages by numerical integration (P(|f(Z)| <= h), h the re-solves' own
+        # 95% half-width).
+        pytest.param(
+            _reviewers_tail_bends, 0.9288, "warn", id="re-review's tail bends"
+        ),
+        pytest.param(lambda x: x + 0.137 * x**2, 0.9459, None, id="mild quadratic"),
+        pytest.param(
+            lambda x: x + 0.20 * x**2, 0.9338, "warn", id="moderate quadratic"
+        ),
+        pytest.param(lambda x: x + 0.30 * x**2, 0.9178, "fail", id="strong quadratic"),
+    ],
+)
+def test_implied_wald_coverage_reads_what_the_rigid_shift_formula_misreads(
+    distortion, true_coverage, tier
+):
+    linear = _paired_normal_quantiles(2000)
+    resolved = distortion(linear)
+    coverage = d._implied_wald_coverage(linear, resolved, 1.0)
+    assert coverage == pytest.approx(true_coverage, abs=0.002)
+
+    warn_level, fail_level = d._wald_coverage_levels(d.DiagnosticConfig())
+    reading_tier = (
+        "fail" if coverage < fail_level else "warn" if coverage < warn_level else None
+    )
+    assert reading_tier == tier
+    # The mean-shift gate, reading the same draws, sees at most a warning -- and on the
+    # re-review's example and the moderate quadratic, nothing at all.
+    mean_shift = abs(float(np.mean(resolved - linear)))
+    assert d.wald_coverage_at_bias(mean_shift) > fail_level
+    assert d.wald_coverage_at_bias(mean_shift) > coverage
+
+
+def test_implied_wald_coverage_is_nan_when_there_is_nothing_to_match():
+    linear = np.array([-1.0, 1.0, -0.5, 0.5])
+    assert math.isnan(d._implied_wald_coverage(linear, linear, 0.0))
+    assert math.isnan(d._implied_wald_coverage(linear[:2], linear[:2], 1.0))
+    assert math.isnan(
+        d._implied_wald_coverage(linear, np.array([np.nan, 1.0, -0.5, 0.5]), 1.0)
+    )
+    assert math.isnan(d._implied_wald_coverage(np.zeros(4), np.zeros(4), 1.0))
+
+
+def test_the_tail_coverage_levels_move_with_the_mean_shift_floors():
+    warn_level, fail_level = d._wald_coverage_levels(d.DiagnosticConfig())
+    assert warn_level == pytest.approx(0.9396, abs=1e-4)
+    assert fail_level == pytest.approx(0.9209, abs=1e-4)
+    config = d.DiagnosticConfig(
+        mean_shift_warn_tolerance_se=0.2, mean_shift_tolerance_se=0.4
+    )
+    assert d._wald_coverage_levels(config) == (
+        d.wald_coverage_at_bias(0.2),
+        d.wald_coverage_at_bias(0.4),
+    )
+
+
+def test_an_affine_map_reads_exactly_nominal_tail_coverage_in_the_real_bootstrap():
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    result = _run_scalar_bootstrap(
+        _affine_map(B), stacks, B, V_hat, d.DiagnosticConfig(num_bootstrap_draws=100)
+    )
+    assert result.status == CheckStatuses.PASSED
+    # Float32 re-solves reproduce the linear ones to rounding, and the reading inherits
+    # nothing more than that rounding.
+    assert result.metrics["wald_coverage_by_target"]["theta_0"] == pytest.approx(
+        0.95, abs=1e-5
+    )
+    assert result.metrics["wald_coverage_warned"] is False
+
+
+def test_the_bootstrap_flags_a_tail_displacement_its_other_gates_cannot_see():
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    w = math.sqrt(float(V_hat[0, 0]))
+    result = _run_scalar_bootstrap(
+        _tail_bends_map(w, 0.5),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+        ),
+    )
+    # Every gate the bootstrap had before is quiet ...
+    assert result.metrics["mean_shift_se"] < result.metrics["mean_shift_warn_threshold"]
+    band_lo, band_hi = result.metrics["se_ratio_null_band"]
+    assert band_lo < result.metrics["se_ratio_by_target"]["theta_0"] < band_hi
+    assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
+    # ... and the tail reading is not.
+    assert result.status == CheckStatuses.WARNING
+    assert result.metrics["warning_drivers"] == ["wald_coverage"]
+    assert result.metrics["failure_drivers"] == []
+    assert result.metrics["variance_confirmed"] is True
+    coverage = result.metrics["wald_coverage_worst"]
+    assert (
+        result.metrics["wald_coverage_fail_level"]
+        < coverage
+        < result.metrics["wald_coverage_warn_level"]
+    )
+
+    # A warn-tier location finding: the verdict stands, and the caveat quotes the measured
+    # coverage, not the mean shift's rigid-shift figure (which did not fire).
+    report = _report_with_verdict({"multiplier_bootstrap": result})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    text = _next_step_text(report)
+    assert text.startswith("CAVEAT") and "is usable" in text
+    assert f"cover about {coverage:.1%}" in text
+    assert "average shift" not in text
+    summary = d.format_diagnostic_summary(report, color=False)
+    assert "matched against the linearized draws" in summary
+
+
+@pytest.mark.parametrize(
+    "name", ["multiplier_bootstrap", "exact_nonlinear_perturbation"]
+)
+@pytest.mark.parametrize(
+    ("drivers", "expected"),
+    [
+        (["wald_coverage"], DiagnosticVerdicts.NOT_CERTIFIED),
+        (["mean_shift", "wald_coverage"], DiagnosticVerdicts.NOT_CERTIFIED),
+        (["se_ratio_above", "wald_coverage"], DiagnosticVerdicts.INVALID),
+        (["solver_fragility", "wald_coverage"], DiagnosticVerdicts.INVALID),
+    ],
+)
+def test_a_tail_coverage_failure_routes_like_a_mean_shift_failure(
+    name, drivers, expected
+):
+    check = _resolve_check(name, CheckStatuses.FAILED, drivers)
+    assert d._is_location_only(check) is (expected == DiagnosticVerdicts.NOT_CERTIFIED)
+    verdict, _ = _verdict_for(check)
+    assert verdict == expected
+
+
+def test_a_tail_coverage_warning_is_not_the_conservative_signal():
+    # Like a mean-shift warning, it is about where the interval sits; only a below-band SE
+    # ratio says the variance is overstated.
+    verdict, _ = _verdict_for(
+        _resolve_check(
+            "multiplier_bootstrap",
+            CheckStatuses.WARNING,
+            [],
+            ["wald_coverage"],
+            shift=0.1,
+        )
+    )
+    assert verdict == DiagnosticVerdicts.CERTIFIED
+
+
+def test_a_location_failure_on_an_unhealthy_bootstrap_gets_no_next_step(monkeypatch):
+    # The narrow bump fails the tail-coverage gate. With 3 of its 200 re-solves failing, the
+    # FAILED from the converged subset stands (excluding the hard draws can only hide
+    # distortion), but the solver is too unhealthy to have confirmed the variance -- so the run
+    # is NOT CERTIFIED with no "re-centre it" NEXT STEP, which would claim it had.
+    _fail_the_first_resolves(monkeypatch, 3)
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    w = math.sqrt(float(V_hat[0, 0]))
+    result = _run_scalar_bootstrap(
+        _narrow_bump_map(w, 0.55, 0.5),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+        ),
+    )
+    assert result.status == CheckStatuses.FAILED
+    assert result.metrics["failure_drivers"] == ["wald_coverage"]
+    assert result.metrics["variance_confirmed"] is False
+    report = _report_with_verdict({"multiplier_bootstrap": result})
+    assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
+    assert d._verdict_next_step_lines(report) == []

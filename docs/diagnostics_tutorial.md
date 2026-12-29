@@ -81,7 +81,7 @@ a genuine statistical finding (e.g. the root wasn't actually solved) can look id
 | `classification == "indeterminate"`, `bread_stability` is the culprit | `numerical_sensitivity_max_relative_se_change` | The reported SEs move under a numerically negligible perturbation of the bread -- numerical fragility distinct from identification (the rank gate, which *fails*, covers that). |
 | `classification == "locally_supported"`, but `warnings` is non-empty | Which check's name prefixes each warning string | `local_nonlinearity` and `influence_concentration` warnings never change the classification (see section 3, and section 4.4 for influence_concentration specifically -- it has *no* path to anything but `PASSED`/`WARNING` at all) -- read them yourself, they're the two checks most likely to have something real to say even when nothing "failed." |
 | You turned on the expensive checks and got `indeterminate` from `exact_nonlinear_perturbation` | `root_failure_fraction`/`num_converged_trials` vs. `num_trials`, then `mean_shift_gate_evaluable` and the warnings | Either some continuation solves failed but not enough to statistically confirm a rate above target (a confirmed rate -- Clopper-Pearson lower bound over `bad_direction_probability_target` -- reads `failed`, not `indeterminate`; the unhealthy gate below that is driven by the *observed* fraction, so zero observed failures no longer reads `indeterminate` at small direction counts), or a distortion gate could not be evaluated at all (typically a singular target covariance), which is deliberately not a pass. The distortion statistics you do get were computed on the converged subset only, which is optimistically selected -- treat them as a lower bound on trouble. `root_failure_upper_bound` (Clopper-Pearson) is still reported if you want the certified bound; ~300+ directions for a ~1% one. |
-| `multiplier_bootstrap` is `failed` | `root_failure_fraction` and its lower bound first, then `se_ratio_by_target` vs. `se_ratio_null_band`, `mean_shift_se` vs. `mean_shift_threshold` | Confirmed fragility (the re-solve failure rate's Clopper-Pearson lower bound clears `bad_direction_probability_target` -- the equation measurably cannot be re-solved under resampling-scale perturbations), bootstrap SEs above the null band for at least one identified target (the sandwich SE likely *understated* -- the dangerous direction), or systematically displaced resampled roots (curvature bias, past the `0.50 SE` failing floor). Do not report the interval as-is. Check `failure_drivers`: if it is `["mean_shift"]` alone, the variance was verified and only the interval's CENTRE is at fault, which is why the verdict is `not_certified` rather than `invalid` and why the percentile refit bootstrap fixes it. |
+| `multiplier_bootstrap` is `failed` | `root_failure_fraction` and its lower bound first, then `se_ratio_by_target` vs. `se_ratio_null_band`, `mean_shift_se` vs. `mean_shift_threshold`, `wald_coverage_worst` vs. `wald_coverage_fail_level` | Confirmed fragility (the re-solve failure rate's Clopper-Pearson lower bound clears `bad_direction_probability_target` -- the equation measurably cannot be re-solved under resampling-scale perturbations), bootstrap SEs above the null band for at least one identified target (the sandwich SE likely *understated* -- the dangerous direction), or systematically displaced resampled roots (curvature bias: an average shift past the `0.50 SE` failing floor, or tails displaced enough that a Wald interval covers under `92.1%`). Do not report the interval as-is. Check `failure_drivers`: if it holds only location gates (`mean_shift`, `wald_coverage`), the variance was verified and only the interval's CENTRE is at fault, which is why the verdict is `not_certified` rather than `invalid` and why the percentile refit bootstrap fixes it. |
 | `multiplier_bootstrap` is `warning` | `se_ratio_by_target` below the band | Bootstrap SEs sit *below* the sandwich's: the sandwich is likely overstating uncertainty (the conservative blow-up direction ADS-142 found to be the common failure mode). The interval's direction is trustworthy; its width is inflated. |
 | `multiplier_bootstrap` is `indeterminate` | `root_failure_fraction`, `se_ratio_band_unevaluable_targets`, `mean_shift_gate_evaluable` | Either re-solves failed at a rate above target but below statistical confirmation (a confirmed rate reads `failed`), or a gate could not be fully evaluated -- e.g. a target with no identified sandwich SE to compare against, so no SE comparison was performed for it. Both read as "cannot certify," not "probably fine": the check is built never to pass on an unevaluated or optimistically censored comparison. Whether that design property translates into catching real anticonservative designs is what the in-flight bootstrap-validation experiment (`docs/adr/0002`, "Follow-up experiments") is meant to measure -- wave 2 itself contained no anticonservative cells to test it on. |
 | A re-solve check ran fewer trials than you configured (`num_trials` < `num_planned_trials`, or `monte_carlo_counts["num_bootstrap_draws_executed"]` < `num_bootstrap_draws`) | `early_stopped`, `early_stop_reason`, and the warning naming the truncation | The sequential early stop fired: too few trials could still converge to compute any ensemble statistic, so no completion could have passed -- the status is `failed` when the failure rate is statistically confirmed, `indeterminate` otherwise. Deliberate and (for real-sized plans) status-preserving, not a crash or a timeout -- section 4.6. The reported fractions and Clopper-Pearson bounds are computed on what actually ran, so they are wider, never narrower. |
@@ -343,23 +343,25 @@ re-differentiated, which is what makes hundreds of directions tractable; each co
 runs to its iteration budget, its residual tolerance, or the divergence abort described at the end
 of this section) instead of a one-step
 Taylor correction, then reports `se_ratios` (generalized-eigenvalue nonlinear-to-linear SE ratios),
-`mean_shift_se`, `quantile_shifts_se`, and Clopper-Pearson upper bounds on root-failure/branch-change/
+`mean_shift_se`, `wald_coverage_by_target`, `quantile_shifts_se`, and Clopper-Pearson upper bounds
+on root-failure/branch-change/
 domain-failure fractions. Ensemble statistics are computed on **converged** solves only, and the
 `se_ratios` verdict is judged against a **simulated finite-J null band** for the observed
 converged pattern, not a fixed band -- the former hardcoded `[0.95, 1.05]` band ignored the
 finite-direction sampling noise of the ensemble covariance and failed 100% of the ADS-142
 experiment's 6,648 replicates, near-affine cells included (`docs/adr/0002`, results section).
 Three-tier status logic: `failed` if a distortion gate fires on the converged subset
-(above-band `se_ratios`; `mean_shift_se` above `mean_shift_threshold`; a change in the width
-between the 2.5% and 97.5% points beyond `quantile_shift_tolerance_se`, `0.10` by default -- a
-shift that moves both together is a displacement, left to the mean-shift gate; below-band
+(above-band `se_ratios`; `mean_shift_se` above `mean_shift_threshold`; the tail coverage below
+`wald_coverage_fail_level`; a change in the width between the 2.5% and 97.5% points beyond
+`quantile_shift_tolerance_se`, `0.10` by default -- a shift that moves both together is a
+displacement, left to the location gates; below-band
 `se_ratios` counts only when
 the solver is healthy, since convergence-censoring itself compresses the ensemble);
 `indeterminate` if too few solves converged, or gates pass but the observed failure fraction
 exceeds `config.bad_direction_probability_target` (a pass on the optimistically-censored subset
 is unearned; a failure on it is trustworthy), or a gate could not be evaluated at all -- an
-unevaluable `se_ratios` comparison (singular target covariance) or mean-shift gate is
-`indeterminate`, never `passed`; `passed` otherwise.
+unevaluable `se_ratios` comparison (singular target covariance), mean-shift gate or
+tail-coverage gate is `indeterminate`, never `passed`; `passed` otherwise.
 
 `mean_shift_se` is measured on complete `+/-` pairs only and compared against TWO banded
 thresholds: `mean_shift_warn_threshold = max(mean_shift_null_upper,
@@ -373,14 +375,26 @@ the band is what stops raw sampling noise -- about `0.26` SE in one dimension at
 `mean_shift_worst_contrast_wald_coverage` and `mean_shift_num_rows` are all reported so you can
 see which bound and what it costs. That coverage number is a bound over linear contrasts of the
 targets, not each interval's own coverage -- exact when you report one target, conservative when
-you report several (see `docs/diagnostics.md`).
+you report several (see `docs/diagnostics.md`) -- and it assumes the whole distribution of
+re-solves moved rigidly.
+
+That assumption is why there is a second location gate. A Wald interval's coverage is decided in
+the tails, and a bend in the estimating equation can move the tails much more than the average:
+two bends near `+/-2 SE` that leave `92.9%` coverage move the average only `0.14 SE`. The
+tail-coverage reading (`wald_coverage_by_target`) matches the re-solved draws to the linearized
+ones quantile by quantile and reads off the coverage of an interval sized to the re-solves' own
+spread. It is exactly `95%` under any symmetric distortion and exactly the rigid-shift formula
+for a rigid shift, so it needs no null band, and it warns below `94.0%` and fails below `92.1%`
+-- the coverages the two mean-shift floors stand for. A firing is a location finding, routed
+like a mean shift.
 
 The floors are set from Wald coverage, which is the whole consequence of the statistic: `b_L` is
 a bias of the estimate in units of its own SE, so a nominal-95% interval centred on it covers
 `0.940` at `0.30 SE` and `0.921` at `0.50 SE`. Between the two floors the check reads `warning`
 and the run can still be `certified` -- the variance was verified, the interval is merely off
 centre, and the CAVEAT line says by how much. Above the failing floor it reads `failed`, but a
-mean-shift-ONLY failure gives `not_certified`, not `invalid`: see the verdict section of
+LOCATION-only failure (the mean shift, the tail coverage, or both) gives `not_certified`, not
+`invalid`: see the verdict section of
 `docs/diagnostics.md`. The CAVEAT/NEXT STEP line appears only when it agrees with the verdict
 above it and the check it quotes actually confirmed the variance (`variance_confirmed`): a
 mean shift measured by a bootstrap whose re-solves failed too often to trust is reported in that
@@ -392,7 +406,8 @@ and compares bootstrap SEs against the sandwich SEs, judged against their own si
 band -- the per-dataset, no-simulator verdict. The band is applied **per target, over the targets
 whose ratio is finite**: an unidentified target (zero sandwich SE) is listed in
 `se_ratio_band_unevaluable_targets` and blocks a `passed`, but no longer silences the comparison
-for its identified siblings. It shares the exact check's banded mean-shift gate verbatim.
+for its identified siblings. It shares the exact check's banded mean-shift gate and its
+tail-coverage gate verbatim.
 `multiplier_bootstrap="auto"` runs it only when
 the cheap `a_{j,l}` screen (`bootstrap_screen_a_jl_threshold`, default `0.05`) trips **or**
 `check_local_nonlinearity` did not `pass` outright, which is the calibrated division of labor:

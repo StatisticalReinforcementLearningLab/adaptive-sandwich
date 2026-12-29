@@ -90,6 +90,13 @@ class DiagnosticConfig:
     # 0.949 at 0.10, 0.940 at 0.30, 0.921 at 0.50, 0.830 at 1.0. Warning at 0.30 SE costs one
     # coverage point, failing at 0.50 SE costs three.
     #
+    # That conversion assumes the re-solved estimates moved RIGIDLY. When curvature bends the
+    # tails more than the middle it understates the loss -- plain quadratic curvature at a
+    # 0.30 SE mean shift leaves 91.7%, and a bend confined to +/-2 SE can leave 92.9% at
+    # 0.14 SE -- so both re-solve checks also read the coverage at the tails directly
+    # (_implied_wald_coverage) and hold it to the two levels these floors imply, 0.940 and
+    # 0.921 (_wald_coverage_levels).
+    #
     # The former single 0.10 floor was NOT calibrated: it entered docs/adr/0002 as the
     # a-priori "material distortion" definition used as an ANSWER KEY for calibrating the cheap
     # a_{j,l} screen, then survived as this floor when the null band was added. At 0.10 it
@@ -488,21 +495,23 @@ _VERDICT_KEY_CAUSES = {
         "driving the estimate"
     ),
     # A location-only failure is listed here, not under INVALID, because _derive_verdict routes
-    # it here: a [fail] mean-shift row can sit under a NOT CERTIFIED verdict, and a key that
-    # promised "nothing measured a problem" beside "one of the [fail] criteria above" for INVALID
-    # contradicted the rows it was explaining.
+    # it here: a [fail] mean-shift or tail-coverage row can sit under a NOT CERTIFIED verdict,
+    # and a key that promised "nothing measured a problem" beside "one of the [fail] criteria
+    # above" for INVALID contradicted the rows it was explaining.
     DiagnosticVerdicts.NOT_CERTIFIED: (
         "nothing measured a problem with the variance, but the interval could not be "
         "validated: a check came back INDETERMINATE, an input check was skipped, the screen "
         "called for the multiplier bootstrap and it did not run, or a re-solve check's only "
-        "[fail] was its mean shift (the estimate sits off centre). This is NOT YET VALIDATED "
-        "rather than wrong, and is usually a re-run away -- enable the data checks, set "
+        "[fail] rows were its mean shift or tail coverage (the estimate sits off centre). "
+        "This is NOT YET VALIDATED rather than wrong, and is usually a re-run away -- "
+        "enable the data checks, set "
         'multiplier_bootstrap="auto", or re-centre the interval; see the NEXT STEP line below '
         "when one applies"
     ),
     DiagnosticVerdicts.INVALID: (
         "a check measured a real problem -- one of the [fail] criteria above other than a "
-        "mean shift on its own, or an unidentified estimate component"
+        "re-solve check's mean shift or tail coverage on their own, or an unidentified "
+        "estimate component"
     ),
 }
 
@@ -989,15 +998,39 @@ def _legend_lines(row_names: Sequence[str] = (), verdict_basis: str = "") -> lis
     return lines
 
 
-def _mean_shift_next_step_lines(report: DiagnosticReport) -> list[str]:
+def _fired_location_gates(metrics: dict[str, Any]) -> dict[str, tuple[bool, float]]:
     """
-    The caveat/next-step block for a mean-shift finding at either tier, or [] when there is
-    none.
+    The location gates that fired on one re-solve check, as {gate: (failed, coverage)} -- the
+    coverage each says a 95% Wald interval keeps. A report written before the tail-coverage gate
+    carries only the mean shift's keys; a mean-shift entry without its coverage derives it from
+    the shift, as the check itself does.
+    """
+    fired: dict[str, tuple[bool, float]] = {}
+    if metrics.get("mean_shift_failed") or metrics.get("mean_shift_warned"):
+        shift = metrics.get("mean_shift_se", math.nan)
+        fired["mean_shift"] = (
+            bool(metrics.get("mean_shift_failed")),
+            metrics.get(
+                "mean_shift_worst_contrast_wald_coverage", wald_coverage_at_bias(shift)
+            ),
+        )
+    if metrics.get("wald_coverage_failed") or metrics.get("wald_coverage_warned"):
+        fired["wald_coverage"] = (
+            bool(metrics.get("wald_coverage_failed")),
+            metrics.get("wald_coverage_worst", math.nan),
+        )
+    return fired
+
+
+def _location_next_step_lines(report: DiagnosticReport) -> list[str]:
+    """
+    The caveat/next-step block for a LOCATION finding at either tier -- the mean shift, the tail
+    coverage, or both -- or [] when there is none.
 
     Exists because the verdict word is about the VARIANCE ("report the adjusted sandwich
     variance") while this finding is about the estimate's LOCATION: a CERTIFIED run carrying a
-    mean-shift warning would otherwise print an unqualified "report it", and a NOT_CERTIFIED
-    one would not say which of its several possible causes applied or that a remedy exists.
+    location warning would otherwise print an unqualified "report it", and a NOT_CERTIFIED one
+    would not say which of its several possible causes applied or that a remedy exists.
 
     The block makes two claims and is printed only when both hold for this run: that the quoted
     check confirmed the variance (see _variance_confirmed), and what it says about the interval
@@ -1013,7 +1046,7 @@ def _mean_shift_next_step_lines(report: DiagnosticReport) -> list[str]:
     # The block's whole claim is "the variance was confirmed, only the centre was not", so it
     # must be suppressed when ANY re-solve check reports a spread finding -- not merely when
     # the one being quoted does. With both expensive checks enabled they can disagree: the
-    # exact check can be mean-shift-only while the bootstrap has an above-band SE ratio, and
+    # exact check can be location-only while the bootstrap has an above-band SE ratio, and
     # scoping this test to the candidate alone would print "the variance was confirmed, just
     # re-centre" under an INVALID verdict that says the opposite.
     spread_findings = set()
@@ -1021,23 +1054,27 @@ def _mean_shift_next_step_lines(report: DiagnosticReport) -> list[str]:
         spread_findings |= set(_status_drivers(result, "failure_drivers") or []) | set(
             _status_drivers(result, "warning_drivers") or []
         )
-    if spread_findings - {"mean_shift"}:
+    if spread_findings - _LOCATION_DRIVERS:
         return []
 
     # A failing-tier finding is quoted ahead of a warn-tier one whatever their sizes -- the two
     # checks' thresholds differ with their null bands, and it is the failure that sets the
-    # verdict -- and within a tier, the larger displacement.
+    # verdict -- and within a tier, the one that leaves the interval the least coverage.
     worst = None
     for name, result in resolve_checks:
-        failed = bool(result.metrics.get("mean_shift_failed"))
-        if not (failed or result.metrics.get("mean_shift_warned")):
+        fired = _fired_location_gates(result.metrics)
+        coverages = [
+            coverage for _, coverage in fired.values() if not math.isnan(coverage)
+        ]
+        if not coverages:
             continue
-        shift = result.metrics.get("mean_shift_se", math.nan)
-        if not math.isnan(shift) and (worst is None or (failed, shift) > worst[:2]):
-            worst = (failed, shift, name, result)
+        failed = any(gate_failed for gate_failed, _ in fired.values())
+        coverage = min(coverages)
+        if worst is None or (failed, -coverage) > (worst[0], -worst[1]):
+            worst = (failed, coverage, name, result, fired)
     if worst is None:
         return []
-    failed, worst_shift, worst_name, worst_result = worst
+    failed, _, worst_name, worst_result, fired = worst
 
     # First claim: "the reported VARIANCE was confirmed by <check>". A check can measure a
     # displacement while its solver is unhealthy or its band unevaluable, and then it confirmed
@@ -1060,29 +1097,66 @@ def _mean_shift_next_step_lines(report: DiagnosticReport) -> list[str]:
     elif report.verdict not in reportable:
         return []
 
-    coverage = worst_result.metrics.get(
-        "mean_shift_worst_contrast_wald_coverage", wald_coverage_at_bias(worst_shift)
-    )
-    threshold_key = "mean_shift_threshold" if failed else "mean_shift_warn_threshold"
-    threshold = worst_result.metrics.get(threshold_key, math.nan)
+    metrics = worst_result.metrics
     lead = "NEXT STEP" if failed else "CAVEAT"
     verb = (
         "is not supported as-is"
         if failed
         else "is usable, with one caveat worth stating"
     )
+    comparison = (
+        "bootstrap-vs-sandwich"
+        if worst_name == "multiplier_bootstrap"
+        else "nonlinear-vs-linear"
+    )
+    shift = metrics.get("mean_shift_se", math.nan)
+    if "wald_coverage" in fired:
+        # The tail reading measures the interval's coverage directly, so it is the figure
+        # quoted. The mean shift's figure assumes a rigid displacement, and its promise that
+        # each target's interval covers "at least" what the worst contrast does is exactly what
+        # a tail-coverage finding contradicts.
+        tail_failed, tail_coverage = fired["wald_coverage"]
+        level = metrics.get(
+            "wald_coverage_fail_level" if tail_failed else "wald_coverage_warn_level",
+            math.nan,
+        )
+        average = ""
+        if "mean_shift" in fired:
+            shift_failed, _ = fired["mean_shift"]
+            threshold = metrics.get(
+                "mean_shift_threshold" if shift_failed else "mean_shift_warn_threshold",
+                math.nan,
+            )
+            average = (
+                f"an average shift of {shift:.3g} SE (threshold {threshold:.3g}) and "
+            )
+        target = (
+            metrics.get("wald_coverage_worst_target") or "the worst-affected target"
+        )
+        measured = (
+            f"{average}the re-solved estimates' tails sitting off centre, so a 95% Wald "
+            f"interval centred on this estimate {verb}: matched quantile by quantile against "
+            f"the linearized draws, expect the interval on {target} to cover about "
+            f"{tail_coverage:.1%} (threshold {level:.1%})"
+        )
+    else:
+        _, coverage = fired["mean_shift"]
+        threshold_key = (
+            "mean_shift_threshold" if failed else "mean_shift_warn_threshold"
+        )
+        threshold = metrics.get(threshold_key, math.nan)
+        measured = (
+            f"the re-solved estimates sitting {shift:.3g} SE off centre (threshold "
+            f"{threshold:.3g}), so a 95% Wald interval centred on this estimate {verb}: on the "
+            f"worst-affected linear contrast expect it to cover about {coverage:.1%}, and an "
+            "individual target's interval at least that"
+        )
     text = (
-        f"{lead}: the reported VARIANCE was confirmed by {worst_name} -- its "
-        f"{'bootstrap-vs-sandwich' if worst_name == 'multiplier_bootstrap' else 'nonlinear-vs-linear'} "
-        f"SE comparison passed -- but the same check measured the "
-        f"re-solved estimates sitting {worst_shift:.3g} SE off centre (threshold "
-        f"{threshold:.3g}), so a 95% Wald interval centred on this estimate {verb}: on the "
-        f"worst-affected linear contrast expect it to cover about {coverage:.1%}, and an "
-        f"individual target's interval at least that. The remedy is the percentile refit "
-        f"bootstrap, which "
-        f"re-centres the interval without changing the variance: re-run with "
-        f"percentile_bootstrap_draws set (see docs/adr/0003) and report "
-        f"percentile_bootstrap_ci."
+        f"{lead}: the reported VARIANCE was confirmed by {worst_name} -- its {comparison} SE "
+        f"comparison passed -- but the same check measured {measured}. The remedy is the "
+        "percentile refit bootstrap, which re-centres the interval without changing the "
+        "variance: re-run with percentile_bootstrap_draws set (see docs/adr/0003) and report "
+        "percentile_bootstrap_ci."
     )
     return textwrap.wrap(
         text,
@@ -1109,11 +1183,12 @@ def _verdict_next_step_lines(report: DiagnosticReport | None) -> list[str]:
     if report is None:
         return []
 
-    # The mean-shift tiers, at either severity: the verdict word alone cannot say that what was
-    # measured is an off-centre interval rather than a bad variance, nor that there is a
-    # specific remedy for it. Checked before the bootstrap-not-run branch because a run can
-    # only have a mean-shift finding if a re-solve check DID run.
-    location_lines = _mean_shift_next_step_lines(report)
+    # The location tiers (mean shift, tail coverage), at either severity: the verdict word
+    # alone cannot say that what was measured is an off-centre interval rather than a bad
+    # variance, nor that there is a specific remedy for it. Checked before the
+    # bootstrap-not-run branch because a run can only have a location finding if a re-solve
+    # check DID run.
+    location_lines = _location_next_step_lines(report)
     if location_lines:
         return location_lines
 
@@ -2720,6 +2795,15 @@ def _mean_shift_null_upper(
     )["mean_shift_upper"]
 
 
+# The nominal-95% two-sided normal quantile and the standard normal CDF, shared by the
+# coverage formulas below.
+_WALD_Z = 1.959963984540054
+
+
+def _standard_normal_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
 def wald_coverage_at_bias(bias_in_se: float) -> float:
     """
     Coverage of a nominal-95% Wald interval centred on an estimate that is `bias_in_se` standard
@@ -2737,9 +2821,9 @@ def wald_coverage_at_bias(bias_in_se: float) -> float:
     """
     if math.isnan(bias_in_se):
         return math.nan
-    z = 1.959963984540054
-    normal_cdf = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))  # noqa: E731
-    return normal_cdf(z - abs(bias_in_se)) - normal_cdf(-z - abs(bias_in_se))
+    return _standard_normal_cdf(_WALD_Z - abs(bias_in_se)) - _standard_normal_cdf(
+        -_WALD_Z - abs(bias_in_se)
+    )
 
 
 def _evaluate_mean_shift_gate(
@@ -2828,9 +2912,13 @@ def _mean_shift_criteria(
     could only name one of them -- the old single row said "at most 0.1 SE (the largest expected
     if nothing were wrong)", which was both uncalibrated and, at the failing tier, a claim about
     the wrong quantity.
+
+    The coverage in the value assumes the shift is rigid; the tail-coverage rows beside these
+    measure it without that assumption, so the value says which one it is.
     """
     value = (
-        f"{b_L:.3g} SE (worst-contrast Wald coverage >= {wald_coverage_at_bias(b_L):.1%})"
+        f"{b_L:.3g} SE (worst-contrast Wald coverage >= "
+        f"{wald_coverage_at_bias(b_L):.1%} if the shift is rigid)"
         if gate_evaluable
         else "not evaluable on this ensemble"
     )
@@ -2960,6 +3048,204 @@ def _tail_quantile_shifts(
     }
 
 
+# The two LOCATION gates of the re-solve checks: findings about where the interval SITS rather
+# than about the reported variance. A FAILED check whose failure drivers all come from this set
+# routes to NOT_CERTIFIED rather than INVALID (see _is_location_only).
+_LOCATION_DRIVERS = frozenset({"mean_shift", "wald_coverage"})
+
+
+def _implied_wald_coverage(
+    linear: np.ndarray, nonlinear: np.ndarray, se: float
+) -> float:
+    """
+    The coverage a nominal-95% Wald interval would have if the re-solved estimates were the
+    estimator's sampling distribution, counting only where the interval SITS: the reading the
+    tail-coverage gate of both re-solve checks judges, for one scalar contrast.
+
+    Why the mean shift is not enough. The mean-shift gate measures where the AVERAGE re-solve
+    landed and converts that into coverage as if the whole distribution had moved rigidly
+    (wald_coverage_at_bias). A Wald interval misses when the estimate lands more than 1.96 SE
+    out, so its coverage is decided in the tails, and the tails need not move with the average:
+    a bend confined to about +/-2 SE moves both 2.5%/97.5% points 0.59 SE while the average moves
+    0.14 SE and the spread barely changes, which leaves 92.9% coverage and trips neither the
+    mean-shift floors nor any spread gate; plain quadratic curvature at a 0.30 SE mean shift
+    leaves 91.7%, not the 94.0% a rigid shift of that size would.
+
+    How it is read. The re-solved draws are matched to the linearized ones quantile by quantile
+    (both samples are sorted; they come from the same perturbations, so under an affine
+    estimating equation they are identical and the matching is the identity). The interval is
+    sized to the re-solves' own spread -- half the distance between the re-solved values matched
+    to the linearized +/-1.96 -- so a change of spread, which the SE-ratio band and the exact
+    check's width gate judge, does not count here, and a symmetric distortion of any shape reads
+    exactly 95%. The reading is the linearized N(0, 1) probability of the draws the matching
+    places inside that interval.
+
+    Properties: exactly 0.95 when the re-solves reproduce the linearization, at any number of
+    draws -- the reading's Monte Carlo noise scales with the distortion it measures, so it needs
+    no null band; and exactly wald_coverage_at_bias(d) for a rigid displacement d, so the
+    mean-shift floors' coverage levels carry over unchanged (see _wald_coverage_levels).
+
+    Past the outermost draws the matching is extended linearly with the slope of its outermost
+    10% of draws on that side (at least two), clamped to [0.5, 2]. With the exact check's default
+    30 draws, +/-1.96 sits at the edge of the sample; extending with slope 1 overstated an
+    ordinary quadratic's lower-tail misses enough to warn on 42% of runs at a true 94.6%, and
+    the fitted slope brings that to 1%.
+
+    NaN when the contrast has no identified SE or the ensemble is too thin to match.
+    """
+    if not se > 0:
+        return math.nan
+    lin = np.sort(np.asarray(linear, dtype=np.float64).ravel()) / se
+    nl = np.sort(np.asarray(nonlinear, dtype=np.float64).ravel()) / se
+    if (
+        lin.size < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE
+        or lin.size != nl.size
+        or not (np.all(np.isfinite(lin)) and np.all(np.isfinite(nl)))
+        or not np.ptp(lin) > 0
+    ):
+        return math.nan
+    num_outer = max(2, math.ceil(0.10 * lin.size))
+
+    def outer_slope(x: np.ndarray, y: np.ndarray) -> float:
+        x_centred = x - x.mean()
+        spread = float(np.sum(x_centred**2))
+        if not spread > 0:
+            return 1.0
+        slope = float(np.sum(x_centred * (y - y.mean())) / spread)
+        return min(max(slope, 0.5), 2.0) if math.isfinite(slope) else 1.0
+
+    slope_lo = outer_slope(lin[:num_outer], nl[:num_outer])
+    slope_hi = outer_slope(lin[-num_outer:], nl[-num_outer:])
+
+    def to_resolved(x: float) -> float:
+        if x <= lin[0]:
+            return float(nl[0] + (x - lin[0]) * slope_lo)
+        if x >= lin[-1]:
+            return float(nl[-1] + (x - lin[-1]) * slope_hi)
+        return float(np.interp(x, lin, nl))
+
+    def to_linear(y: float) -> float:
+        if y <= nl[0]:
+            return float(lin[0] + (y - nl[0]) / slope_lo)
+        if y >= nl[-1]:
+            return float(lin[-1] + (y - nl[-1]) / slope_hi)
+        return float(np.interp(y, nl, lin))
+
+    half_width = 0.5 * (to_resolved(_WALD_Z) - to_resolved(-_WALD_Z))
+    if not half_width > 0:
+        return math.nan
+    return _standard_normal_cdf(to_linear(half_width)) - _standard_normal_cdf(
+        to_linear(-half_width)
+    )
+
+
+def _wald_coverage_levels(config: DiagnosticConfig) -> tuple[float, float]:
+    """
+    The tail-coverage gate's (warn, fail) levels: the coverage a rigid displacement by each
+    mean-shift floor leaves -- 0.940 and 0.921 at the defaults. Deriving them keeps both
+    location gates holding the interval to one standard, and moves a level with its floor.
+    """
+    return (
+        wald_coverage_at_bias(config.mean_shift_warn_tolerance_se),
+        wald_coverage_at_bias(config.mean_shift_tolerance_se),
+    )
+
+
+def _evaluate_wald_coverage_gate(
+    coverage_by_target: dict[str, float], config: DiagnosticConfig
+) -> dict[str, Any]:
+    """
+    The tail-coverage gate shared by both re-solve checks, returned as the check's metrics for
+    it: the per-target readings of _implied_wald_coverage, the worst one and its target, the
+    two levels, and whether the gate was evaluable, warned and failed.
+
+    Judged on the worst target among those with a reading. A target without one has no
+    identified SE, so no Wald interval to judge, and the SE-ratio band already holds such a run
+    at INDETERMINATE. Unlike the mean-shift gate this needs no null band and no censoring guard:
+    each converged draw contributes its linearized and re-solved values together, so an
+    undistorted ensemble reads exactly 95% whichever draws survived.
+    """
+    warn_level, fail_level = _wald_coverage_levels(config)
+    readings = {
+        label: value
+        for label, value in coverage_by_target.items()
+        if not math.isnan(value)
+    }
+    worst_target = min(readings, key=readings.__getitem__) if readings else ""
+    worst = readings[worst_target] if readings else math.nan
+    return {
+        "wald_coverage_by_target": dict(coverage_by_target),
+        "wald_coverage_worst": worst,
+        "wald_coverage_worst_target": worst_target,
+        "wald_coverage_warn_level": warn_level,
+        "wald_coverage_fail_level": fail_level,
+        "wald_coverage_gate_evaluable": bool(readings),
+        "wald_coverage_warned": bool(readings and worst < warn_level),
+        "wald_coverage_failed": bool(readings and worst < fail_level),
+    }
+
+
+def _wald_coverage_criteria(gate: dict[str, Any]) -> list[CriterionResult]:
+    """
+    The tail-coverage gate's summary rows, one per tier like _mean_shift_criteria's, so the
+    reader sees both the level required to report the interval as-is and the level required to
+    report it at all.
+    """
+    evaluable = gate["wald_coverage_gate_evaluable"]
+    value = (
+        f"worst {gate['wald_coverage_worst']:.1%} ({gate['wald_coverage_worst_target']})"
+        if evaluable
+        else "not evaluable on this ensemble"
+    )
+    return [
+        CriterionResult(
+            description=(
+                "matched against the linearized draws, the re-solves' tails leave a 95% Wald "
+                f"interval at least {gate[level_key]:.1%} coverage on every target (below "
+                f"it, the interval sits off centre enough to cost {cost})"
+            ),
+            value=value,
+            ok=(not gate[fired_key]) if evaluable else None,
+            severity=severity,
+        )
+        for level_key, fired_key, severity, cost in (
+            (
+                "wald_coverage_fail_level",
+                "wald_coverage_failed",
+                "fail",
+                "more than ~3 points of coverage",
+            ),
+            (
+                "wald_coverage_warn_level",
+                "wald_coverage_warned",
+                "warn",
+                "about a point of coverage",
+            ),
+        )
+    ]
+
+
+def _wald_coverage_message(gate: dict[str, Any], tier: str) -> str:
+    """
+    The one-sentence finding for a tail-coverage exceedance, shared by both re-solve checks and
+    phrased like _mean_shift_message: what was measured, and that it is about where the
+    interval sits rather than about the reported variance. `tier` is "failure" or "warning".
+    """
+    level = gate[
+        "wald_coverage_fail_level" if tier == "failure" else "wald_coverage_warn_level"
+    ]
+    worst = gate["wald_coverage_worst"]
+    lead = "systematically off centre" if tier == "failure" else "off centre"
+    return (
+        f"Tail coverage {worst:.1%} on {gate['wald_coverage_worst_target']} is below its "
+        f"{tier} level {level:.1%}: matched quantile by quantile against the linearized draws, "
+        f"the re-solved estimates' tails sit {lead}, so a 95% Wald interval sized to their "
+        f"spread covers about {worst:.1%} of them rather than 95%. This is a statement about "
+        "where the interval sits, not about the reported variance; the percentile refit "
+        "bootstrap (percentile_bootstrap_draws) re-centres it."
+    )
+
+
 def check_exact_nonlinear_perturbations(
     g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
     eta_hat: jnp.ndarray,
@@ -2976,7 +3262,8 @@ def check_exact_nonlinear_perturbations(
     """
     Section 4/6: solves the exact nonlinear perturbation for each of num_exact_directions
     (paired +/- when configured), reports a^{NL}_{j,l}, generalized-eigenvalue SE-ratios, mean
-    shift, quantile shift, and Clopper-Pearson upper bounds on failure/branch-change fractions.
+    shift, tail coverage, quantile shift, and Clopper-Pearson upper bounds on
+    failure/branch-change fractions.
 
     The ensemble may be shorter than the plan: the sequential early stop (see
     _starvation_early_stop_reached) abandons the remaining directions once no completion of the
@@ -3141,6 +3428,12 @@ def check_exact_nonlinear_perturbations(
             quantile_shifts[label] = _tail_quantile_shifts(
                 z_linear[:, idx], z_nonlinear[:, idx], se
             )
+        wald_coverage_by_target = {
+            label: _implied_wald_coverage(
+                z_linear[:, idx], z_nonlinear[:, idx], se_l[idx]
+            )
+            for idx, label in enumerate(target_labels)
+        }
     else:
         se_ratios = np.full(V_L_lin.shape[0], math.nan)
         b_L = math.nan
@@ -3148,6 +3441,7 @@ def check_exact_nonlinear_perturbations(
         quantile_shifts = {
             label: dict.fromkeys(_TAIL_SHIFT_KEYS, math.nan) for label in target_labels
         }
+        wald_coverage_by_target = {label: math.nan for label in target_labels}
         warnings_list.append(
             f"Only {num_converged} of {num_trials} exact perturbation solves converged -- "
             "too few for any ensemble statistic; the check is INDETERMINATE."
@@ -3214,6 +3508,11 @@ def check_exact_nonlinear_perturbations(
         warnings_list,
     )
 
+    wald_coverage = _evaluate_wald_coverage_gate(wald_coverage_by_target, config)
+    wald_coverage_gate_evaluable = wald_coverage["wald_coverage_gate_evaluable"]
+    wald_coverage_warned = wald_coverage["wald_coverage_warned"]
+    wald_coverage_failed = wald_coverage["wald_coverage_failed"]
+
     # An ABOVE-band se_ratio on the converged subset is trustworthy under censoring (the
     # excluded directions are the hardest, so exclusion biases the spread DOWN); a BELOW-band
     # ratio on a censored subset is exactly what that censoring produces on its own, so it only
@@ -3221,11 +3520,12 @@ def check_exact_nonlinear_perturbations(
     se_ratio_failed = se_ratio_above or (se_ratio_below and not solver_unhealthy)
     gates_failed = se_ratio_failed
     quantile_shift_failed = False
-    if mean_shift_failed:
+    if mean_shift_failed or wald_coverage_failed:
         gates_failed = True
     # Only the WIDTH part of the tail shifts is a variance finding. Their common part is a
-    # displacement, which the mean-shift gate above has already judged; failing it here too
-    # would route a location-only run to INVALID (see _tail_quantile_shifts).
+    # displacement, which the two location gates above (mean shift, tail coverage) have
+    # already judged; failing it here too would route a location-only run to INVALID (see
+    # _tail_quantile_shifts).
     for shifts in quantile_shifts.values():
         width = shifts["width_shift_se"]
         if not math.isnan(width) and abs(width) > config.quantile_shift_tolerance_se:
@@ -3233,11 +3533,11 @@ def check_exact_nonlinear_perturbations(
             quantile_shift_failed = True
 
     # Which gate(s) actually produced this run's status, recorded for _derive_verdict so it can
-    # tell a LOCATION finding (mean shift: the estimate is off centre; the reported variance is
-    # untouched and may have just passed its own band) from a VARIANCE finding (se_ratios,
-    # quantile shifts) without re-deriving any of the logic above. A consumer reading an older
-    # pickled report finds these keys absent, which _derive_verdict treats as the pre-split
-    # behaviour: every failure is a variance failure.
+    # tell a LOCATION finding (mean shift, tail coverage: the estimate is off centre; the
+    # reported variance is untouched and may have just passed its own band) from a VARIANCE
+    # finding (se_ratios, quantile shifts) without re-deriving any of the logic above. A
+    # consumer reading an older pickled report finds these keys absent, which _derive_verdict
+    # treats as the pre-split behaviour: every failure is a variance failure.
     #
     # solver_fragility is FIRST and is recorded even though it short-circuits the ladder below:
     # leaving it out let a run that confirmed re-solve fragility AND failed its mean-shift gate
@@ -3251,25 +3551,27 @@ def check_exact_nonlinear_perturbations(
             ("se_ratio_above", se_ratio_above),
             ("se_ratio_below", se_ratio_below and not solver_unhealthy),
             ("mean_shift", mean_shift_failed),
+            ("wald_coverage", wald_coverage_failed),
             ("quantile_shift", quantile_shift_failed),
         )
         if fired
     ]
     # Recorded on their own terms, NOT gated on the final status: a spread finding that is
-    # outranked by a failure elsewhere is still a spread finding, and the mean-shift caveat's
-    # suppression guard needs to see it (see _mean_shift_next_step_lines).
+    # outranked by a failure elsewhere is still a spread finding, and the location caveat's
+    # suppression guard needs to see it (see _location_next_step_lines).
     warning_drivers = [
         name
         for name, fired in (
             ("se_ratio_below", se_ratio_below and solver_unhealthy),
             ("mean_shift", mean_shift_warned and not mean_shift_failed),
+            ("wald_coverage", wald_coverage_warned and not wald_coverage_failed),
         )
         if fired
     ]
     # Whether the SE comparison reached a conclusion AND passed: a healthy solver, every target's
     # ratio evaluable and inside its band, no quantile shift. The drivers cannot say this -- an
     # unhealthy solver or an unevaluable band records no driver at all -- yet it is exactly what
-    # the mean-shift caveat asserts ("the reported VARIANCE was confirmed"), so it is recorded
+    # the location caveat asserts ("the reported VARIANCE was confirmed"), so it is recorded
     # here rather than re-derived from the status, which for a location-only FAILED says nothing
     # about it either way.
     variance_confirmed = bool(
@@ -3314,7 +3616,11 @@ def check_exact_nonlinear_perturbations(
             f"{config.bad_direction_probability_target}; gates passed on the converged subset "
             "but that subset is optimistically selected."
         )
-    elif not (se_ratio_band_evaluable and mean_shift_gate_evaluable):
+    elif not (
+        se_ratio_band_evaluable
+        and mean_shift_gate_evaluable
+        and wald_coverage_gate_evaluable
+    ):
         # An unevaluable gate is not a pass -- the same convention this check already applies to
         # an ensemble too small for any statistic at all.
         unevaluable = [
@@ -3322,6 +3628,7 @@ def check_exact_nonlinear_perturbations(
             for name, ok in (
                 ("se_ratios", se_ratio_band_evaluable),
                 ("mean_shift", mean_shift_gate_evaluable),
+                ("wald_coverage", wald_coverage_gate_evaluable),
             )
             if not ok
         ]
@@ -3331,19 +3638,22 @@ def check_exact_nonlinear_perturbations(
             "ensemble (typically a singular target covariance), so no comparison against their "
             "null bands was performed; the check is INDETERMINATE rather than passed."
         )
-    elif mean_shift_warned:
+    elif mean_shift_warned or wald_coverage_warned:
         # Every spread gate passed and the solver is healthy: the only finding is that the
         # re-solved estimates sit off centre by enough to cost a point of coverage but not
         # enough to invalidate the interval. WARNING, not FAILED -- see _evaluate_mean_shift_gate.
         status = CheckStatuses.WARNING
-        warnings_list.append(
-            _mean_shift_message(
-                b_L,
-                mean_shift_warn_threshold,
-                "warning",
-                config.mean_shift_warn_tolerance_se,
+        if mean_shift_warned:
+            warnings_list.append(
+                _mean_shift_message(
+                    b_L,
+                    mean_shift_warn_threshold,
+                    "warning",
+                    config.mean_shift_warn_tolerance_se,
+                )
             )
-        )
+        if wald_coverage_warned:
+            warnings_list.append(_wald_coverage_message(wald_coverage, "warning"))
     else:
         status = CheckStatuses.PASSED
 
@@ -3353,6 +3663,8 @@ def check_exact_nonlinear_perturbations(
                 b_L, mean_shift_threshold, "failure", config.mean_shift_tolerance_se
             )
         )
+    if wald_coverage_failed:
+        warnings_list.append(_wald_coverage_message(wald_coverage, "failure"))
 
     metrics = {
         "a_nl_by_target": {
@@ -3378,6 +3690,7 @@ def check_exact_nonlinear_perturbations(
         "warning_drivers": warning_drivers,
         "variance_confirmed": variance_confirmed,
         "quantile_shifts_se": quantile_shifts,
+        **wald_coverage,
         "num_trials": num_trials,
         "num_converged_trials": num_converged,
         **accounting_metrics,
@@ -3419,7 +3732,8 @@ def check_exact_nonlinear_perturbations(
         if max_quantile_location_shift > config.quantile_shift_tolerance_se:
             quantile_width_value += (
                 f" (both tails also moved {max_quantile_location_shift:.3g} SE together: "
-                "a displacement, judged by the mean-shift row, not here)"
+                "a displacement, judged by the mean-shift and tail-coverage rows, not "
+                "here)"
             )
     se_ratio_excused = se_ratio_below and solver_unhealthy
     if se_ratio_band_evaluable:
@@ -3479,6 +3793,7 @@ def check_exact_nonlinear_perturbations(
             mean_shift_warned,
             mean_shift_failed,
         ),
+        *_wald_coverage_criteria(wald_coverage),
         CriterionResult(
             description=(
                 "the ensemble's 2.5%-to-97.5% range widens or narrows by at most "
@@ -3567,9 +3882,12 @@ def check_multiplier_bootstrap(
     finite-draw null band mean the nonlinearly-solved sampling distribution disagrees with the
     sandwich's linearization: wider -> FAILED (the sandwich SE is understated -- the
     anticonservative direction), narrower -> WARNING (overstated -- the conservative direction,
-    the blow-up phenomenon of docs/adr/0002). A high non-convergence rate across draws is
-    itself evidence of solver-level fragility under resampling-scale perturbations ->
-    INDETERMINATE.
+    the blow-up phenomenon of docs/adr/0002). Two LOCATION gates judge where the interval
+    sits rather than its width: the mean shift of the re-solved estimates, and the coverage
+    a Wald interval keeps at their tails (_implied_wald_coverage). Each warns at ~1 coverage
+    point and fails at ~3, and a run that fails only these is NOT_CERTIFIED, not INVALID.
+    A high non-convergence rate across draws is itself evidence of solver-level fragility
+    under resampling-scale perturbations -> INDETERMINATE.
 
     The ensemble may be shorter than the plan: the sequential early stop (see
     _starvation_early_stop_reached) abandons the remaining draws once no completion of the
@@ -3599,6 +3917,9 @@ def check_multiplier_bootstrap(
 
     se_l = standard_errors_for_contrasts(V_hat, L)
     z_rows: list[np.ndarray] = []
+    # Each converged trial's LINEARIZED target displacement, row-aligned with z_rows: the
+    # tail-coverage gate matches the two samples quantile by quantile.
+    z_linear_rows: list[np.ndarray] = []
     converged_pattern: list[tuple[float, int]] = []
     convergence_flags: list[bool] = []
     nonfinite_flags: list[bool] = []
@@ -3706,6 +4027,7 @@ def check_multiplier_bootstrap(
                 continue
             converged_pattern.append((sign, j))
             z_rows.append(L @ solved["delta_nl"])
+            z_linear_rows.append(L @ (sign * base_delta[j]))
 
     num_trials = len(convergence_flags)
     num_converged = len(converged_pattern)
@@ -3758,6 +4080,11 @@ def check_multiplier_bootstrap(
             label: float(bootstrap_se[idx] / se_l[idx]) if se_l[idx] > 0 else math.nan
             for idx, label in enumerate(target_labels)
         }
+        z_linear = np.array(z_linear_rows)
+        wald_coverage_by_target = {
+            label: _implied_wald_coverage(z_linear[:, idx], z[:, idx], se_l[idx])
+            for idx, label in enumerate(target_labels)
+        }
         mean_shift_rows, mean_shift_pattern = _mean_shift_ensemble(
             z, converged_pattern, config.paired_directions
         )
@@ -3776,6 +4103,7 @@ def check_multiplier_bootstrap(
     else:
         bootstrap_se = np.full(len(target_labels), math.nan)
         se_ratio_by_target = {label: math.nan for label in target_labels}
+        wald_coverage_by_target = {label: math.nan for label in target_labels}
         b_L = math.nan
         mean_shift_pattern = list(converged_pattern)
         warnings_list.append(
@@ -3839,6 +4167,11 @@ def check_multiplier_bootstrap(
         warnings_list,
     )
 
+    wald_coverage = _evaluate_wald_coverage_gate(wald_coverage_by_target, config)
+    wald_coverage_gate_evaluable = wald_coverage["wald_coverage_gate_evaluable"]
+    wald_coverage_warned = wald_coverage["wald_coverage_warned"]
+    wald_coverage_failed = wald_coverage["wald_coverage_failed"]
+
     narrower_than_band_message = (
         "Bootstrap SEs fall below the sandwich SEs beyond the simulated null band: the "
         "sandwich SE is likely overstated (conservative) on this dataset."
@@ -3860,7 +4193,7 @@ def check_multiplier_bootstrap(
         )
     elif num_converged < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE:
         status = CheckStatuses.INDETERMINATE
-    elif any_above or mean_shift_failed:
+    elif any_above or mean_shift_failed or wald_coverage_failed:
         status = CheckStatuses.FAILED
         if any_above:
             warnings_list.append(
@@ -3876,6 +4209,8 @@ def check_multiplier_bootstrap(
                     config.mean_shift_tolerance_se,
                 )
             )
+        if wald_coverage_failed:
+            warnings_list.append(_wald_coverage_message(wald_coverage, "failure"))
     elif solver_unhealthy:
         status = CheckStatuses.INDETERMINATE
         warnings_list.append(
@@ -3884,7 +4219,9 @@ def check_multiplier_bootstrap(
             "fragile under resampling-scale perturbations, and the converged subset is "
             "optimistically selected."
         )
-    elif not (band_evaluable and mean_shift_gate_evaluable):
+    elif not (
+        band_evaluable and mean_shift_gate_evaluable and wald_coverage_gate_evaluable
+    ):
         # An unevaluable gate is not a pass: with no SE comparison performed for some target (or
         # no evaluable mean-shift comparison at all) there is nothing left to have passed.
         status = CheckStatuses.INDETERMINATE
@@ -3905,14 +4242,19 @@ def check_multiplier_bootstrap(
                 "The bootstrap mean-shift gate could not be evaluated on this ensemble, so the "
                 "check is INDETERMINATE rather than passed."
             )
+        if not wald_coverage_gate_evaluable:
+            warnings_list.append(
+                "The bootstrap tail-coverage gate could not be evaluated for any target, so "
+                "the check is INDETERMINATE rather than passed."
+            )
         if any_below:
             warnings_list.append(narrower_than_band_message)
-    elif any_below or mean_shift_warned:
-        # Two different WARNINGs share this rung and must not be confused downstream: a
+    elif any_below or mean_shift_warned or wald_coverage_warned:
+        # Two kinds of WARNING share this rung and must not be confused downstream: a
         # below-band ratio is a statement about the reported VARIANCE (overstated -> the
-        # calibrated CONSERVATIVE verdict), a mean-shift warning is a statement about where the
-        # interval SITS (the variance just passed its own band). warning_drivers below is what
-        # lets _derive_verdict keep them apart.
+        # calibrated CONSERVATIVE verdict), a mean-shift or tail-coverage warning is a statement
+        # about where the interval SITS (the variance just passed its own band).
+        # warning_drivers below is what lets _derive_verdict keep them apart.
         status = CheckStatuses.WARNING
         if any_below:
             warnings_list.append(narrower_than_band_message)
@@ -3925,6 +4267,8 @@ def check_multiplier_bootstrap(
                     config.mean_shift_warn_tolerance_se,
                 )
             )
+        if wald_coverage_warned:
+            warnings_list.append(_wald_coverage_message(wald_coverage, "warning"))
     else:
         status = CheckStatuses.PASSED
 
@@ -3938,6 +4282,7 @@ def check_multiplier_bootstrap(
             ("solver_fragility", solver_confirmed_unhealthy),
             ("se_ratio_above", any_above),
             ("mean_shift", mean_shift_failed),
+            ("wald_coverage", wald_coverage_failed),
         )
         if fired
     ]
@@ -3950,6 +4295,7 @@ def check_multiplier_bootstrap(
         for name, fired in (
             ("se_ratio_below", any_below),
             ("mean_shift", mean_shift_warned and not mean_shift_failed),
+            ("wald_coverage", wald_coverage_warned and not wald_coverage_failed),
         )
         if fired
     ]
@@ -3984,6 +4330,7 @@ def check_multiplier_bootstrap(
         "mean_shift_failed": mean_shift_failed,
         "mean_shift_worst_contrast_wald_coverage": wald_coverage_at_bias(b_L),
         "mean_shift_num_rows": len(mean_shift_pattern),
+        **wald_coverage,
         "failure_drivers": failure_drivers,
         "warning_drivers": warning_drivers,
         "variance_confirmed": variance_confirmed,
@@ -4083,6 +4430,7 @@ def check_multiplier_bootstrap(
             mean_shift_warned,
             mean_shift_failed,
         ),
+        *_wald_coverage_criteria(wald_coverage),
     ]
     return CheckResult(
         name="multiplier_bootstrap",
@@ -4883,24 +5231,24 @@ def _status_drivers(result: CheckResult | None, key: str) -> list[str] | None:
 
 def _is_location_only(result: CheckResult) -> bool:
     """
-    True when a FAILED re-solve check failed its mean-shift gate and nothing else -- i.e. the
-    finding is about WHERE the estimate sits, not about the variance, which its own SE
-    comparison did not impeach. That comparison usually passed, but it can also have been
-    inconclusive (an unhealthy solver, an unevaluable band); the run is NOT_CERTIFIED either
-    way, and _variance_confirmed says which. See the location_only_failure rung in
-    _derive_verdict.
+    True when a FAILED re-solve check failed only its location gates -- the mean shift, the
+    tail coverage, or both (_LOCATION_DRIVERS) -- i.e. the finding is about WHERE the estimate
+    sits, not about the variance, which its own SE comparison did not impeach. That comparison
+    usually passed, but it can also have been inconclusive (an unhealthy solver, an
+    unevaluable band); the run is NOT_CERTIFIED either way, and _variance_confirmed says which.
+    See the location_only_failure rung in _derive_verdict.
 
     False for any check that does not record drivers, which keeps reports pickled before the
     two-tier gate reading exactly as they did: every failure a variance failure.
     """
     drivers = _status_drivers(result, "failure_drivers")
-    return drivers == ["mean_shift"]
+    return bool(drivers) and set(drivers) <= _LOCATION_DRIVERS
 
 
 def _variance_confirmed(result: CheckResult) -> bool:
     """
     Whether a re-solve check's own SE comparison reached a conclusion and passed -- the premise
-    of the mean-shift caveat, "the reported VARIANCE was confirmed by <check>".
+    of the location caveat, "the reported VARIANCE was confirmed by <check>".
 
     Read from the check's `variance_confirmed` metric. A report written before that metric
     existed can still vouch for it through a WARNING status, which both re-solve checks reach
@@ -4928,7 +5276,7 @@ def _derive_verdict(
 
     Precedence, and the evidence behind each rung:
 
-    1. INVALID -- any hard/measured failure EXCEPT a mean-shift-only one (see rung 2), or a
+    1. INVALID -- any hard/measured failure EXCEPT a location-only one (see rung 2), or a
        rank-deficient target covariance
        (`bread_stability`'s `target_covariance_rank_estimate < theta_dim`). The rank condition
        is pulled up to INVALID rather than left in UNCERTIFIABLE because it identified 76/76 of
@@ -4944,18 +5292,20 @@ def _derive_verdict(
        not run (`multiplier_bootstrap="off"`, or the report predates the check): the calibrated
        division of labor makes the bootstrap the verdict layer once the screen trips, so its
        absence there means no verdict was reached, not a pass -- or a LOCATION-only failure: a
-       re-solve check whose mean shift cleared its failing floor (default 0.5 SE, ~3 coverage
-       points) while its SE comparison found nothing wrong with the variance. The Wald interval
+       re-solve check whose mean shift or tail coverage cleared its failing level (default
+       0.5 SE, or 92.1% coverage at the tails -- ~3 coverage points either way) while its SE
+       comparison found nothing wrong with the variance. The Wald interval
        is unsupported, so this is not a pass; the variance is not impeached, so it is not
        INVALID either. (Whether that comparison actually CONFIRMED the variance, or was left
        inconclusive by an unhealthy solver, does not move this rung -- an inconclusive check is
        NOT_CERTIFIED on its own -- but it decides whether the summary may say so; see
-       _mean_shift_next_step_lines.)
+       _location_next_step_lines.)
     3. CONSERVATIVE -- nothing failed or unresolved, but a calibrated conservatism signal fired:
        the bootstrap's below-band WARNING (sandwich SE overstated), or
        `influence_concentration`'s WARNING (its n_eff floor has measured precision 0.73 /
        recall 0.59 for a >2x-inflated variance, and the inflation it predicts is conservative).
-       A bootstrap WARNING driven ONLY by the mean-shift warn tier does not reach this rung --
+       A bootstrap WARNING driven ONLY by a location warn tier (mean shift, tail coverage) does
+       not reach this rung --
        it says the interval is off centre, not that its width is inflated.
     4. CERTIFIED -- everything else, with `verdict_basis` recording how: "bootstrap" (the
        linearization-free SE comparison ran and passed) or "screen" (the run was quiet enough
@@ -5024,8 +5374,8 @@ def _derive_verdict(
 
     influence = check_results.get("influence_concentration")
     # A bootstrap WARNING is only the CONSERVATIVE signal when it is the below-band SE ratio --
-    # the calibrated "variance is wider than it needs to be" finding. A mean-shift warning
-    # shares the WARNING status but says the opposite kind of thing (the variance was
+    # the calibrated "variance is wider than it needs to be" finding. A location warning (mean
+    # shift, tail coverage) shares the WARNING status but says the opposite kind of thing (the variance was
     # confirmed; the interval is off centre by ~1 coverage point), so it must not borrow a
     # verdict that reads "width likely inflated". It leaves the verdict CERTIFIED and is
     # surfaced by the check's own row and the caveat line under the verdict.

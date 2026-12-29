@@ -324,7 +324,13 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   lean on, so an unhealthy solver suppresses the gate (an observed exceedance is reported as a
   warning instead), and the status logic turns that into `indeterminate` rather than a pass.
 - `quantile_shifts_se[label]`: the 2.5%/97.5% quantiles of the nonlinear draws minus the linear
-  draws, in SE units, for each scalar contrast -- also exactly `0` per direction for a linear map.
+  draws, in SE units, for each scalar contrast (`lower_shift_se`, `upper_shift_se`) -- also
+  exactly `0` per direction for a linear map. Each entry also splits the two into
+  `location_shift_se`, their mean (both tails moving together: a displacement), and
+  `width_shift_se`, half their difference (the tails moving apart, positive when they spread
+  out). Only `width_shift_se` feeds the quantile gate below; a displacement is the mean-shift
+  gate's to judge, and gating on the raw endpoints failed a pure displacement of more than
+  `0.10` SE as a variance finding.
 - `root_failure_fraction`/`branch_change_fraction`/`domain_failure_fraction` and their
   Clopper-Pearson upper bounds (`root_failure_upper_bound`, etc., at `config.confidence_level`,
   default `0.95`), plus `num_converged_trials`.
@@ -348,10 +354,12 @@ converged. Otherwise `failed` if a distortion gate fires
 on the converged subset -- `se_ratios` **above** the null band, `mean_shift_se` above its banded
 FAILING threshold `max(mean_shift_null_upper, config.mean_shift_tolerance_se)` (the tolerance
 defaults to `0.50` and acts as the floor, not as the whole comparison; between the warn floor
-`0.30` and that one the check reads `warning` instead), or any quantile shift beyond
-`config.quantile_shift_tolerance_se` (default `0.10`); a below-band `se_ratios` also fails, but
-only when the solver is healthy, because convergence-censoring itself compresses the converged
-subset (the excluded directions are the hardest ones), making below-band readings on a censored
+`0.30` and that one the check reads `warning` instead), or any target's `width_shift_se` beyond
+`config.quantile_shift_tolerance_se` (default `0.10`; the tails' common shift is a displacement,
+left to the mean-shift gate, so it cannot fail this one as a variance finding); a below-band
+`se_ratios` also fails, but only when the solver is healthy, because convergence-censoring
+itself compresses the converged subset (the excluded directions are the hardest ones), making
+below-band readings on a censored
 ensemble an artifact. A `failed` from the converged subset stands even under heavy censoring --
 the same censoring argument makes it *optimistically* selected, so a failure on it is
 trustworthy, while a pass on it is not: gates passing with an unhealthy solver reads

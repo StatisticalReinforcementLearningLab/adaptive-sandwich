@@ -2787,21 +2787,29 @@ def _narrow_bump_map(w, curvature, width):
 
 
 def test_exact_check_warns_rather_than_fails_on_a_moderate_mean_shift():
-    # ~0.37 SE: past the warn floor (0.30, ~1 coverage point) and under the failing one
+    # ~0.39 SE: past the warn floor (0.30, ~1 coverage point) and under the failing one
     # (0.50, ~3 points). The old single floor made this identical to a 5-SE displacement.
+    #
+    # Run at the DEFAULT quantile tolerance, on the narrow bump (which displaces the roots
+    # without widening them). This test used to switch the quantile gate off with 1e6, which
+    # hid that the gate failed every such run as a variance finding: both tails move ~0.55 SE
+    # together, far past the 0.10 tolerance, while their width barely changes.
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     result = _run_scalar_exact_check(
-        _bounded_even_bump_map(w, 0.80),
+        _narrow_bump_map(w, 0.55, 0.5),
         stacks,
         B,
         V_hat,
         d.DiagnosticConfig(
             num_exact_directions=15,
             nonlinear_solver_max_iterations=200,
-            quantile_shift_tolerance_se=1e6,
         ),
     )
+    (shifts,) = result.metrics["quantile_shifts_se"].values()
+    tolerance = d.DiagnosticConfig().quantile_shift_tolerance_se
+    assert abs(shifts["location_shift_se"]) > tolerance
+    assert abs(shifts["width_shift_se"]) < tolerance
     assert result.status == CheckStatuses.WARNING
     assert result.metrics["mean_shift_warned"] is True
     assert result.metrics["mean_shift_failed"] is False
@@ -3426,15 +3434,15 @@ def test_both_resolve_checks_record_whether_they_confirmed_the_variance():
             num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
         ),
     )
+    # The same estimating function for both checks, at the default quantile tolerance.
     exact = _run_scalar_exact_check(
-        _bounded_even_bump_map(w, 0.80),
+        _narrow_bump_map(w, 0.55, 0.5),
         stacks,
         B,
         V_hat,
         d.DiagnosticConfig(
             num_exact_directions=15,
             nonlinear_solver_max_iterations=200,
-            quantile_shift_tolerance_se=1e6,
         ),
     )
     for result in (bootstrap, exact):
@@ -3664,3 +3672,107 @@ def test_the_verdict_key_places_a_location_only_failure_under_not_certified():
     assert "nothing measured a problem," not in not_certified
     assert "mean shift" in not_certified
     assert "other than a mean shift on its own" in invalid
+
+
+# ---------------------------------------------------------------------------
+# 25. REGRESSION (PR #79, Copilot re-review of cfbddd3): the exact check's quantile gate judged
+#     the raw 2.5%/97.5% endpoint shifts, which a plain displacement moves by the same amount, so
+#     it failed a location-only run as a VARIANCE finding (INVALID) at the uncalibrated 0.10 SE
+#     the mean-shift floors replaced. Only the tails' WIDTH change now feeds it.
+# ---------------------------------------------------------------------------
+
+
+def test_tail_quantile_shifts_split_a_displacement_from_a_width_change():
+    rng = np.random.default_rng(0)
+    half = rng.standard_normal(500)
+    linear = np.concatenate(
+        [half, -half]
+    )  # symmetric, like the paired +/- linear ensemble
+    se = 2.0
+
+    displaced = d._tail_quantile_shifts(linear, linear + 0.8, se)
+    assert displaced["lower_shift_se"] == pytest.approx(0.4)
+    assert displaced["upper_shift_se"] == pytest.approx(0.4)
+    assert displaced["location_shift_se"] == pytest.approx(0.4)
+    assert displaced["width_shift_se"] == pytest.approx(0.0, abs=1e-12)
+
+    widened = d._tail_quantile_shifts(linear, 1.1 * linear, se)
+    q_hi = float(np.quantile(linear, 0.975))
+    assert widened["location_shift_se"] == pytest.approx(0.0, abs=1e-12)
+    assert widened["width_shift_se"] == pytest.approx(0.1 * q_hi / se)
+    # For a symmetric spread change the width part IS each endpoint's shift, so the gate's
+    # threshold is unchanged for the case it exists to catch.
+    assert widened["width_shift_se"] == pytest.approx(widened["upper_shift_se"])
+    assert widened["width_shift_se"] == pytest.approx(-widened["lower_shift_se"])
+
+
+def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks():
+    # The narrow bump displaces every root by nearly the same amount. The bootstrap has always
+    # read that as a mean-shift warning; the exact check, on the same estimating function and
+    # at its default quantile tolerance, failed it as a variance finding because both tails
+    # moved ~0.55 SE -- so turning on compute_exact_nonlinear_roots turned CERTIFIED into
+    # INVALID.
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    w = math.sqrt(float(V_hat[0, 0]))
+    gmap = _narrow_bump_map(w, 0.55, 0.5)
+    bootstrap = _run_scalar_bootstrap(
+        gmap,
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+        ),
+    )
+    exact = _run_scalar_exact_check(
+        gmap,
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_exact_directions=15, nonlinear_solver_max_iterations=200
+        ),
+    )
+    for result in (bootstrap, exact):
+        assert result.status == CheckStatuses.WARNING
+        assert result.metrics["failure_drivers"] == []
+        assert result.metrics["warning_drivers"] == ["mean_shift"]
+
+    report = _report_with_verdict(
+        {"multiplier_bootstrap": bootstrap, "exact_nonlinear_perturbation": exact}
+    )
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+
+    # The summary row says where the displacement went instead of silently dropping it.
+    (row,) = [
+        c for c in exact.criteria if "quantile_shift_tolerance_se" in c.description
+    ]
+    assert row.ok is True
+    assert "judged by the mean-shift row" in row.value
+
+
+def test_the_quantile_gate_still_fails_a_tail_width_change():
+    # The bounded even bump at this curvature widens the tails as well as displacing them (the
+    # bootstrap on it fails se_ratio_above). The width part alone is past the tolerance, so the
+    # gate still reports a variance finding and the run is INVALID, as before.
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    w = math.sqrt(float(V_hat[0, 0]))
+    exact = _run_scalar_exact_check(
+        _bounded_even_bump_map(w, 0.80),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_exact_directions=15, nonlinear_solver_max_iterations=200
+        ),
+    )
+    (shifts,) = exact.metrics["quantile_shifts_se"].values()
+    assert (
+        abs(shifts["width_shift_se"]) > d.DiagnosticConfig().quantile_shift_tolerance_se
+    )
+    assert exact.status == CheckStatuses.FAILED
+    assert "quantile_shift" in exact.metrics["failure_drivers"]
+    assert exact.metrics["variance_confirmed"] is False
+    assert not d._is_location_only(exact)
+    report = _report_with_verdict({"exact_nonlinear_perturbation": exact})
+    assert report.verdict == DiagnosticVerdicts.INVALID

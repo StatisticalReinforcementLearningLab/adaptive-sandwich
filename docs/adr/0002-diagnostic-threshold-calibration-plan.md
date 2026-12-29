@@ -838,6 +838,19 @@ record `failure_drivers` / `warning_drivers`, and `_derive_verdict` reads them:
 - Reports pickled before the drivers existed carry neither key and read exactly as they did:
   every failure a variance failure.
 
+**The exact check's quantile gate is split the same way.** It compared the exact re-solves' raw
+2.5%/97.5% endpoints with the linearized ones at `quantile_shift_tolerance_se = 0.10`, and a
+displacement moves both endpoints by the same amount -- so the `0.10` location floor this
+addendum removes from the mean-shift gate came back through the exact check, as a *variance*
+finding (`quantile_shift`) and therefore as INVALID. On the narrow-bump fixture the bootstrap
+reads a 0.40 SE mean-shift warning and certifies, while the exact check on the same estimating
+function failed with both tails shifted 0.55 SE and their width unchanged to 0.005 SE. Each
+target's endpoint shifts are now split into `location_shift_se` (their mean) and
+`width_shift_se` (half their difference), and only the width part fires the gate; the location
+part is the mean-shift gate's. For a symmetric spread change the width part equals each
+endpoint's shift, so the threshold there is unchanged. The exact check is opt-in
+(`compute_exact_nonlinear_roots=False`), so default runs were never affected.
+
 **Caveats.** All of this is at n=100 on one design plus the stored ADS-142 cells; the stored
 values predate the complete-pairs fix; and that the bootstrap's centre displacement equals the
 estimator's true bias is confirmed here (0.08 measured vs 0.12 actual) but not in general. A

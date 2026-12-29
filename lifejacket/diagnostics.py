@@ -102,6 +102,12 @@ class DiagnosticConfig:
     # from 39% to 0.2% and still fires on 100% of the one anticonservative cell in the program.
     mean_shift_warn_tolerance_se: float = 0.30
     mean_shift_tolerance_se: float = 0.50
+    # Applies to the WIDTH part of the exact check's tail shifts only: half the change in the
+    # distance between its 2.5% and 97.5% points. The part that moves both tails together is a
+    # displacement, judged by the two mean-shift floors above; gating on the raw endpoint
+    # shifts re-imposed a 0.10 SE location floor through the exact check, the one the
+    # mean-shift floors replaced (see _tail_quantile_shifts). For a symmetric spread change the
+    # width part equals each endpoint's shift, so the threshold is unchanged there.
     quantile_shift_tolerance_se: float = 0.10
     bad_direction_probability_target: float = 0.01
     confidence_level: float = 0.95
@@ -2912,6 +2918,48 @@ def se_ratios_from_generalized_eigenvalues(
     return np.sqrt(np.clip(eigvals, 0.0, None))
 
 
+_TAIL_SHIFT_KEYS = (
+    "lower_shift_se",
+    "upper_shift_se",
+    "location_shift_se",
+    "width_shift_se",
+)
+
+
+def _tail_quantile_shifts(
+    linear: np.ndarray, nonlinear: np.ndarray, se: float
+) -> dict[str, float]:
+    """
+    How far the exact re-solves' 2.5% and 97.5% points moved from the linearized ones, in SE
+    units, for one scalar contrast -- split into the part that moved both tails together
+    (`location_shift_se`, the mean of the two endpoint shifts) and the part that moved them
+    apart (`width_shift_se`, half their difference; positive when the tails spread out).
+
+    Only the width part says anything about the reported variance, so only it feeds the
+    quantile-shift gate. A common shift is a LOCATION finding -- the estimate is off centre --
+    and the mean-shift gate already judges that against its coverage-calibrated tiers. Gating on
+    the raw endpoint shifts brought the uncalibrated 0.10 SE location floor back in through this
+    gate: a displacement moves both endpoints by the same amount, so a fixture whose tails
+    shifted 0.55 SE with their width unchanged (to 0.005 SE) failed here as a VARIANCE finding
+    and went to INVALID, while the bootstrap on the same estimating function read a 0.40 SE
+    mean-shift warning and certified it. A symmetric spread change moves the two endpoints by
+    equal and opposite amounts, so for it the gate's threshold is exactly what it was.
+
+    Quantiles are translation-equivariant, so for a pure displacement the width part is zero to
+    rounding. The raw endpoint shifts are still reported alongside.
+    """
+    q_lo_lin, q_hi_lin = np.quantile(linear, [0.025, 0.975])
+    q_lo_nl, q_hi_nl = np.quantile(nonlinear, [0.025, 0.975])
+    lower = float((q_lo_nl - q_lo_lin) / se)
+    upper = float((q_hi_nl - q_hi_lin) / se)
+    return {
+        "lower_shift_se": lower,
+        "upper_shift_se": upper,
+        "location_shift_se": 0.5 * (lower + upper),
+        "width_shift_se": 0.5 * (upper - lower),
+    }
+
+
 def check_exact_nonlinear_perturbations(
     g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
     eta_hat: jnp.ndarray,
@@ -3089,22 +3137,16 @@ def check_exact_nonlinear_perturbations(
             b_L = math.nan
         quantile_shifts: dict[str, dict[str, float]] = {}
         for idx, label in enumerate(target_labels):
-            lin_col = z_linear[:, idx]
-            nl_col = z_nonlinear[:, idx]
             se = se_l[idx] if se_l[idx] > 0 else 1.0
-            q_lo_lin, q_hi_lin = np.quantile(lin_col, [0.025, 0.975])
-            q_lo_nl, q_hi_nl = np.quantile(nl_col, [0.025, 0.975])
-            quantile_shifts[label] = {
-                "lower_shift_se": float((q_lo_nl - q_lo_lin) / se),
-                "upper_shift_se": float((q_hi_nl - q_hi_lin) / se),
-            }
+            quantile_shifts[label] = _tail_quantile_shifts(
+                z_linear[:, idx], z_nonlinear[:, idx], se
+            )
     else:
         se_ratios = np.full(V_L_lin.shape[0], math.nan)
         b_L = math.nan
         mean_shift_pattern = list(converged_pattern)
         quantile_shifts = {
-            label: {"lower_shift_se": math.nan, "upper_shift_se": math.nan}
-            for label in target_labels
+            label: dict.fromkeys(_TAIL_SHIFT_KEYS, math.nan) for label in target_labels
         }
         warnings_list.append(
             f"Only {num_converged} of {num_trials} exact perturbation solves converged -- "
@@ -3181,15 +3223,12 @@ def check_exact_nonlinear_perturbations(
     quantile_shift_failed = False
     if mean_shift_failed:
         gates_failed = True
+    # Only the WIDTH part of the tail shifts is a variance finding. Their common part is a
+    # displacement, which the mean-shift gate above has already judged; failing it here too
+    # would route a location-only run to INVALID (see _tail_quantile_shifts).
     for shifts in quantile_shifts.values():
-        if (
-            not math.isnan(shifts["lower_shift_se"])
-            and not math.isnan(shifts["upper_shift_se"])
-            and (
-                abs(shifts["lower_shift_se"]) > config.quantile_shift_tolerance_se
-                or abs(shifts["upper_shift_se"]) > config.quantile_shift_tolerance_se
-            )
-        ):
+        width = shifts["width_shift_se"]
+        if not math.isnan(width) and abs(width) > config.quantile_shift_tolerance_se:
             gates_failed = True
             quantile_shift_failed = True
 
@@ -3360,15 +3399,28 @@ def check_exact_nonlinear_perturbations(
     # NaN mean-shift gate reads [not evaluated], never a NaN posing as a measurement; a
     # below-band SE ratio while the solver is unhealthy does not fail (the excluded directions
     # bias the spread down), so that criterion is excused rather than marked [fail].
-    quantile_shift_values = [
-        abs(shifts[key])
-        for shifts in quantile_shifts.values()
-        for key in ("lower_shift_se", "upper_shift_se")
-        if not math.isnan(shifts[key])
-    ]
-    max_quantile_shift = (
-        max(quantile_shift_values) if quantile_shift_values else math.nan
-    )
+    def _worst_tail_shift(key: str) -> float:
+        values = [
+            abs(shifts[key])
+            for shifts in quantile_shifts.values()
+            if not math.isnan(shifts[key])
+        ]
+        return max(values) if values else math.nan
+
+    max_quantile_width_shift = _worst_tail_shift("width_shift_se")
+    max_quantile_location_shift = _worst_tail_shift("location_shift_se")
+    if math.isnan(max_quantile_width_shift):
+        quantile_width_value = "not evaluated"
+    else:
+        quantile_width_value = f"worst {max_quantile_width_shift:.3g} SE"
+        # Said out loud when the common shift alone would have failed the old raw-endpoint
+        # gate, so a reader comparing this row with the mean-shift row is not left wondering
+        # where a large displacement went.
+        if max_quantile_location_shift > config.quantile_shift_tolerance_se:
+            quantile_width_value += (
+                f" (both tails also moved {max_quantile_location_shift:.3g} SE together: "
+                "a displacement, judged by the mean-shift row, not here)"
+            )
     se_ratio_excused = se_ratio_below and solver_unhealthy
     if se_ratio_band_evaluable:
         se_ratio_value = (
@@ -3429,14 +3481,13 @@ def check_exact_nonlinear_perturbations(
         ),
         CriterionResult(
             description=(
-                "the ensemble's 2.5% and 97.5% points each shift at most "
-                f"{config.quantile_shift_tolerance_se:g} SE (quantile_shift_tolerance_se)"
+                "the ensemble's 2.5%-to-97.5% range widens or narrows by at most "
+                f"{config.quantile_shift_tolerance_se:g} SE at each end "
+                "(quantile_shift_tolerance_se)"
             ),
-            value=f"worst {max_quantile_shift:.3g} SE"
-            if not math.isnan(max_quantile_shift)
-            else "not evaluated",
-            ok=bool(max_quantile_shift <= config.quantile_shift_tolerance_se)
-            if not math.isnan(max_quantile_shift)
+            value=quantile_width_value,
+            ok=bool(max_quantile_width_shift <= config.quantile_shift_tolerance_se)
+            if not math.isnan(max_quantile_width_shift)
             else None,
         ),
     ]

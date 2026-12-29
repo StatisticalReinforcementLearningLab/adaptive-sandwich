@@ -350,8 +350,10 @@ converged pattern, not a fixed band -- the former hardcoded `[0.95, 1.05]` band 
 finite-direction sampling noise of the ensemble covariance and failed 100% of the ADS-142
 experiment's 6,648 replicates, near-affine cells included (`docs/adr/0002`, results section).
 Three-tier status logic: `failed` if a distortion gate fires on the converged subset
-(above-band `se_ratios`; `mean_shift_se` above `mean_shift_threshold`; either quantile shift
-beyond `quantile_shift_tolerance_se`, `0.10` by default; below-band `se_ratios` counts only when
+(above-band `se_ratios`; `mean_shift_se` above `mean_shift_threshold`; a change in the width
+between the 2.5% and 97.5% points beyond `quantile_shift_tolerance_se`, `0.10` by default -- a
+shift that moves both together is a displacement, left to the mean-shift gate; below-band
+`se_ratios` counts only when
 the solver is healthy, since convergence-censoring itself compresses the ensemble);
 `indeterminate` if too few solves converged, or gates pass but the observed failure fraction
 exceeds `config.bad_direction_probability_target` (a pass on the optimistically-censored subset

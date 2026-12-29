@@ -698,6 +698,22 @@ def require_action_probabilities_in_analysis_df_can_be_reconstructed(
     # by 1e-2 to 1, not by 1e-5. Nothing in between is a plausible bug signature.
     actual_values = np.asarray(actual_action_probs, dtype="float64")
     reconstructed_values = np.asarray(reconstructed_action_probs, dtype="float64")
+    # np.testing.assert_allclose, which the subtraction below replaced, also rejected a SHAPE
+    # mismatch; a bare subtraction broadcasts it instead. An action_prob_func that returns a
+    # length-one array rather than a scalar reconstructs to (N, 1) against the recorded (N,),
+    # and (N,) - (N, 1) is an N x N array: a constant-probability policy then passes this HARD
+    # check without any row having been compared to its own record, and any other policy
+    # allocates N^2 differences before crashing while formatting the worst row. Reject the
+    # mismatch by name before subtracting.
+    if reconstructed_values.shape != actual_values.shape:
+        raise ValueError(
+            "require_action_probabilities_in_analysis_df_can_be_reconstructed: "
+            "action_prob_func must return a single probability (a scalar) per call, but the "
+            f"{actual_values.size} active row(s) reconstruct to an array of shape "
+            f"{reconstructed_values.shape} against the {actual_values.shape} recorded "
+            "values. A trailing dimension of 1 means it returns a length-one array; return "
+            "its only element instead."
+        )
     absolute_differences = np.abs(actual_values - reconstructed_values)
     # A NaN on either side must FAIL, and it does not compare greater than anything -- so the
     # mask needs the non-finite test spelled out. (np.testing.assert_allclose, which this

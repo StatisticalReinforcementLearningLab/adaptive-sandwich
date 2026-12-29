@@ -868,4 +868,7 @@ wrong. The tolerance is now `100 * eps_f32` (~1.19e-5), the same noise floor the
 sum-to-zero check uses and ~15x the worst disagreement across the 4,994 passing runs (8.0e-7),
 and the failure is a named `ValueError` rather than a bare `np.testing` `AssertionError`. It
 stays a hard failure and keeps its discriminating power: real wiring errors move probabilities
-by 1e-2 to 1.
+by 1e-2 to 1. Replacing `assert_allclose` also dropped its shape check, which is now explicit:
+an `action_prob_func` returning a length-one array reconstructs to `(N, 1)` against the recorded
+`(N,)`, which a bare subtraction broadcasts to `N x N` -- a constant policy passed without any
+row being compared to its own record, and any other crashed while formatting the message.

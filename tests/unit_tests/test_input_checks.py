@@ -182,6 +182,43 @@ def test_require_action_probabilities_in_analysis_df_can_be_reconstructed_mismat
         )
 
 
+@pytest.mark.parametrize("constant_policy", [False, True])
+def test_reconstruction_rejects_an_action_prob_func_that_returns_a_length_one_array(
+    constant_policy,
+):
+    # np.testing.assert_allclose rejected a shape mismatch; the subtraction that replaced it
+    # broadcast (N,) against the (N, 1) a length-one return value reconstructs to, giving an
+    # N x N comparison. A constant policy then passed this HARD check without any row being
+    # compared to its own record, and any other policy crashed with a TypeError while the
+    # message was being formatted. Both must be the named ValueError.
+    analysis_df, action_prob_func_args = _build_reconstruction_fixture()
+    if constant_policy:
+        analysis_df.loc[analysis_df["active"] == 1, "action_prob"] = 0.5
+
+        def length_one_func(beta, features):
+            return jnp.full((1,), 0.5) + 0.0 * jnp.dot(beta, features)
+
+    else:
+
+        def length_one_func(beta, features):
+            return jnp.dot(beta, features)[None]
+
+    with pytest.raises(
+        ValueError, match=r"must return a single probability"
+    ) as excinfo:
+        input_checks.require_action_probabilities_in_analysis_df_can_be_reconstructed(
+            analysis_df,
+            "action_prob",
+            "calendar_t",
+            "user_id",
+            "active",
+            action_prob_func_args,
+            length_one_func,
+        )
+    assert "(3, 1)" in str(excinfo.value)
+    assert "(3,)" in str(excinfo.value)
+
+
 def test_require_action_probabilities_in_analysis_df_can_be_reconstructed_missing_key_fails_clearly():
     # An active (decision_time, subject_id) with no corresponding non-blank args --
     # must fail with a clear, specific error, not an opaque crash.

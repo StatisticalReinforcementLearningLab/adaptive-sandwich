@@ -827,7 +827,14 @@ record `failure_drivers` / `warning_drivers`, and `_derive_verdict` reads them:
 - Both tiers print a CAVEAT/NEXT STEP block naming the displacement, the expected coverage, and
   the remedy (ADR 0003's percentile refit bootstrap re-centres the interval without touching
   the variance). It is suppressed when a spread gate also fired, since its "the variance was
-  confirmed" premise would then be false.
+  confirmed" premise would then be false -- and, for the same reason, when the quoted check's SE
+  comparison never concluded (an unhealthy solver or an unevaluable band records no driver, so
+  each check now also records `variance_confirmed`). What it says about the interval must also
+  agree with the verdict: the warn-tier CAVEAT ("usable") prints only under `certified` or
+  `conservative`, and the fail-tier NEXT STEP ("re-centre it") only under `not_certified` when
+  setting the location-only failures aside would certify. Before this, a bootstrap with 3 of 200
+  re-solves failed (the float32 rate in the two-cohort example) and a 0.40 SE shift printed "the
+  reported VARIANCE was confirmed ... is usable" directly under NOT CERTIFIED.
 - Reports pickled before the drivers existed carry neither key and read exactly as they did:
   every failure a variance failure.
 

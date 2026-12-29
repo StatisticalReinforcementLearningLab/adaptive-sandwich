@@ -481,16 +481,22 @@ _VERDICT_KEY_CAUSES = {
         "be -- bootstrap standard errors below the sandwich's, or only a handful of subjects "
         "driving the estimate"
     ),
+    # A location-only failure is listed here, not under INVALID, because _derive_verdict routes
+    # it here: a [fail] mean-shift row can sit under a NOT CERTIFIED verdict, and a key that
+    # promised "nothing measured a problem" beside "one of the [fail] criteria above" for INVALID
+    # contradicted the rows it was explaining.
     DiagnosticVerdicts.NOT_CERTIFIED: (
-        "nothing measured a problem, but something could not be concluded: a check came back "
-        "INDETERMINATE, an input check was skipped, or the screen called for the multiplier "
-        "bootstrap and it did not run. This is NOT YET VALIDATED rather than wrong, and is "
-        "usually a re-run away -- enable the data checks, or set "
-        'multiplier_bootstrap="auto"; see the NEXT STEP line below when one applies'
+        "nothing measured a problem with the variance, but the interval could not be "
+        "validated: a check came back INDETERMINATE, an input check was skipped, the screen "
+        "called for the multiplier bootstrap and it did not run, or a re-solve check's only "
+        "[fail] was its mean shift (the estimate sits off centre). This is NOT YET VALIDATED "
+        "rather than wrong, and is usually a re-run away -- enable the data checks, set "
+        'multiplier_bootstrap="auto", or re-centre the interval; see the NEXT STEP line below '
+        "when one applies"
     ),
     DiagnosticVerdicts.INVALID: (
-        "a check measured a real problem -- one of the [fail] criteria above, or an "
-        "unidentified estimate component"
+        "a check measured a real problem -- one of the [fail] criteria above other than a "
+        "mean shift on its own, or an unidentified estimate component"
     ),
 }
 
@@ -986,6 +992,11 @@ def _mean_shift_next_step_lines(report: DiagnosticReport) -> list[str]:
     variance") while this finding is about the estimate's LOCATION: a CERTIFIED run carrying a
     mean-shift warning would otherwise print an unqualified "report it", and a NOT_CERTIFIED
     one would not say which of its several possible causes applied or that a remedy exists.
+
+    The block makes two claims and is printed only when both hold for this run: that the quoted
+    check confirmed the variance (see _variance_confirmed), and what it says about the interval
+    -- "usable" at the warn tier, "not supported as-is, re-centre it" at the failing tier --
+    which must agree with the verdict printed directly above it.
     """
     resolve_checks = [
         (name, report.check_results[name])
@@ -1007,23 +1018,45 @@ def _mean_shift_next_step_lines(report: DiagnosticReport) -> list[str]:
     if spread_findings - {"mean_shift"}:
         return []
 
-    worst_name, worst_result, worst_shift = "", None, -math.inf
+    # A failing-tier finding is quoted ahead of a warn-tier one whatever their sizes -- the two
+    # checks' thresholds differ with their null bands, and it is the failure that sets the
+    # verdict -- and within a tier, the larger displacement.
+    worst = None
     for name, result in resolve_checks:
-        if not (
-            result.metrics.get("mean_shift_warned")
-            or result.metrics.get("mean_shift_failed")
-        ):
+        failed = bool(result.metrics.get("mean_shift_failed"))
+        if not (failed or result.metrics.get("mean_shift_warned")):
             continue
         shift = result.metrics.get("mean_shift_se", math.nan)
-        if not math.isnan(shift) and shift > worst_shift:
-            worst_name, worst_result, worst_shift = name, result, shift
-    if worst_result is None:
+        if not math.isnan(shift) and (worst is None or (failed, shift) > worst[:2]):
+            worst = (failed, shift, name, result)
+    if worst is None:
+        return []
+    failed, worst_shift, worst_name, worst_result = worst
+
+    # First claim: "the reported VARIANCE was confirmed by <check>". A check can measure a
+    # displacement while its solver is unhealthy or its band unevaluable, and then it confirmed
+    # nothing -- it reads INDETERMINATE, or (at the failing tier) a location-only FAILED that is
+    # NOT_CERTIFIED for the same reason an INDETERMINATE check would be.
+    if not _variance_confirmed(worst_result):
+        return []
+    # Second claim: what the block says about the interval must agree with the verdict printed
+    # above it. "Usable" only under a verdict that says to report; "re-centre it" only when the
+    # off-centre estimate is the one thing between this run and certification -- not when
+    # another check failed or came back INDETERMINATE, an input check was skipped, or a bootstrap
+    # the screen called for never ran.
+    reportable = (DiagnosticVerdicts.CERTIFIED, DiagnosticVerdicts.CONSERVATIVE)
+    if failed:
+        if (
+            report.verdict != DiagnosticVerdicts.NOT_CERTIFIED
+            or _verdict_with_location_failures_set_aside(report) not in reportable
+        ):
+            return []
+    elif report.verdict not in reportable:
         return []
 
     coverage = worst_result.metrics.get(
         "mean_shift_worst_contrast_wald_coverage", wald_coverage_at_bias(worst_shift)
     )
-    failed = bool(worst_result.metrics.get("mean_shift_failed"))
     threshold_key = "mean_shift_threshold" if failed else "mean_shift_warn_threshold"
     threshold = worst_result.metrics.get(threshold_key, math.nan)
     lead = "NEXT STEP" if failed else "CAVEAT"
@@ -3194,6 +3227,20 @@ def check_exact_nonlinear_perturbations(
         )
         if fired
     ]
+    # Whether the SE comparison reached a conclusion AND passed: a healthy solver, every target's
+    # ratio evaluable and inside its band, no quantile shift. The drivers cannot say this -- an
+    # unhealthy solver or an unevaluable band records no driver at all -- yet it is exactly what
+    # the mean-shift caveat asserts ("the reported VARIANCE was confirmed"), so it is recorded
+    # here rather than re-derived from the status, which for a location-only FAILED says nothing
+    # about it either way.
+    variance_confirmed = bool(
+        not solver_unhealthy
+        and num_converged >= MIN_CONVERGED_TRIALS_FOR_ENSEMBLE
+        and se_ratio_band_evaluable
+        and not se_ratio_above
+        and not se_ratio_below
+        and not quantile_shift_failed
+    )
 
     # Status precedence: statistically confirmed fragility FAILS outright (measured on all
     # executed trials, so no optimistic-subset caveat applies and it needs no ensemble
@@ -3290,6 +3337,7 @@ def check_exact_nonlinear_perturbations(
         "mean_shift_num_rows": len(mean_shift_pattern),
         "failure_drivers": failure_drivers,
         "warning_drivers": warning_drivers,
+        "variance_confirmed": variance_confirmed,
         "quantile_shifts_se": quantile_shifts,
         "num_trials": num_trials,
         "num_converged_trials": num_converged,
@@ -3854,6 +3902,17 @@ def check_multiplier_bootstrap(
         )
         if fired
     ]
+    # Whether the SE comparison reached a conclusion AND passed -- see the identically-named
+    # flag in check_exact_nonlinear_perturbations. Without it, a mean-shift warning on a run
+    # whose re-solves failed too often to trust printed "the reported VARIANCE was confirmed"
+    # directly under the NOT CERTIFIED verdict that this same unhealthy solver had produced.
+    variance_confirmed = bool(
+        not solver_unhealthy
+        and num_converged >= MIN_CONVERGED_TRIALS_FOR_ENSEMBLE
+        and band_evaluable
+        and not any_above
+        and not any_below
+    )
 
     metrics = {
         "bootstrap_se_by_target": {
@@ -3876,6 +3935,7 @@ def check_multiplier_bootstrap(
         "mean_shift_num_rows": len(mean_shift_pattern),
         "failure_drivers": failure_drivers,
         "warning_drivers": warning_drivers,
+        "variance_confirmed": variance_confirmed,
         "num_draws": num_draws,
         # Distinct multiplier draws actually re-solved. Under the sign-major trial order an early
         # stop truncates the SECOND sign block first, so this equals num_draws unless the stop
@@ -4774,13 +4834,32 @@ def _is_location_only(result: CheckResult) -> bool:
     """
     True when a FAILED re-solve check failed its mean-shift gate and nothing else -- i.e. the
     finding is about WHERE the estimate sits, not about the variance, which its own SE
-    comparison passed. See the location_only_failure rung in _derive_verdict.
+    comparison did not impeach. That comparison usually passed, but it can also have been
+    inconclusive (an unhealthy solver, an unevaluable band); the run is NOT_CERTIFIED either
+    way, and _variance_confirmed says which. See the location_only_failure rung in
+    _derive_verdict.
 
     False for any check that does not record drivers, which keeps reports pickled before the
     two-tier gate reading exactly as they did: every failure a variance failure.
     """
     drivers = _status_drivers(result, "failure_drivers")
     return drivers == ["mean_shift"]
+
+
+def _variance_confirmed(result: CheckResult) -> bool:
+    """
+    Whether a re-solve check's own SE comparison reached a conclusion and passed -- the premise
+    of the mean-shift caveat, "the reported VARIANCE was confirmed by <check>".
+
+    Read from the check's `variance_confirmed` metric. A report written before that metric
+    existed can still vouch for it through a WARNING status, which both re-solve checks reach
+    only with a healthy solver, every gate evaluable and no spread finding; a FAILED or
+    INDETERMINATE status carries no such guarantee, so those read False.
+    """
+    recorded = result.metrics.get("variance_confirmed")
+    if isinstance(recorded, bool):
+        return recorded
+    return result.status == CheckStatuses.WARNING
 
 
 def _derive_verdict(
@@ -4815,8 +4894,12 @@ def _derive_verdict(
        division of labor makes the bootstrap the verdict layer once the screen trips, so its
        absence there means no verdict was reached, not a pass -- or a LOCATION-only failure: a
        re-solve check whose mean shift cleared its failing floor (default 0.5 SE, ~3 coverage
-       points) while its SE comparison passed. The Wald interval is unsupported, so this is not
-       a pass; the variance is not impeached, so it is not INVALID either.
+       points) while its SE comparison found nothing wrong with the variance. The Wald interval
+       is unsupported, so this is not a pass; the variance is not impeached, so it is not
+       INVALID either. (Whether that comparison actually CONFIRMED the variance, or was left
+       inconclusive by an unhealthy solver, does not move this rung -- an inconclusive check is
+       NOT_CERTIFIED on its own -- but it decides whether the summary may say so; see
+       _mean_shift_next_step_lines.)
     3. CONSERVATIVE -- nothing failed or unresolved, but a calibrated conservatism signal fired:
        the bootstrap's below-band WARNING (sandwich SE overstated), or
        `influence_concentration`'s WARNING (its n_eff floor has measured precision 0.73 /
@@ -4870,8 +4953,9 @@ def _derive_verdict(
         # location_only_failure lands here rather than in INVALID: a re-solve check that failed
         # ONLY its mean-shift gate measured the estimate to be off centre by enough to cost
         # real coverage, which does mean the Wald interval is not supported -- but its SE
-        # comparison passed, so "DO NOT REPORT the adjusted sandwich variance" would be a claim
-        # about the one quantity this run actually verified. NOT_CERTIFIED is the honest rung,
+        # comparison did not impeach the variance, so "DO NOT REPORT the adjusted sandwich
+        # variance" would be a claim about the one quantity the check did not find wrong (and
+        # usually verified outright). NOT_CERTIFIED is the honest rung,
         # and it already carries the "fixable, see NEXT STEP" framing that fits: the percentile
         # refit bootstrap re-centres the interval without touching the variance.
         return DiagnosticVerdicts.NOT_CERTIFIED, ""
@@ -4914,6 +4998,48 @@ def _derive_verdict(
     # needed, about a run where it ran and settled the variance.
     basis = VerdictBases.BOOTSTRAP if bootstrap is not None else VerdictBases.SCREEN
     return DiagnosticVerdicts.CERTIFIED, basis
+
+
+def _verdict_with_location_failures_set_aside(report: DiagnosticReport) -> str:
+    """
+    The verdict this run would have reached without its location-only failures, each read as
+    the status its SE comparison earned on its own: PASSED where it confirmed the variance,
+    INDETERMINATE where it did not.
+
+    The failing-tier NEXT STEP promises that re-centring the interval is the remedy, which holds
+    only when this comes out CERTIFIED or CONSERVATIVE. Asking _derive_verdict itself, rather
+    than re-listing its rungs here, keeps that promise in step with the ladder: an indeterminate
+    check elsewhere, a skipped input check, or a bootstrap the screen called for that never ran
+    all still hold the run back, as will any rung added later.
+    """
+    check_results = {
+        name: dataclasses.replace(
+            result,
+            status=CheckStatuses.PASSED
+            if _variance_confirmed(result)
+            else CheckStatuses.INDETERMINATE,
+        )
+        if result.status == CheckStatuses.FAILED and _is_location_only(result)
+        else result
+        for name, result in report.check_results.items()
+    }
+    # tolerances_used is dataclasses.asdict(config); keys a newer or older config does not know
+    # are dropped, and missing ones take their defaults.
+    known_fields = {field.name for field in dataclasses.fields(DiagnosticConfig)}
+    config = DiagnosticConfig(
+        **{
+            key: value
+            for key, value in report.tolerances_used.items()
+            if key in known_fields
+        }
+    )
+    # hard_failed and theta_dim feed only the INVALID rung. Callers ask only about a run already
+    # verdicted NOT_CERTIFIED, which did not take that rung, and setting a location finding aside
+    # cannot reach it; theta_dim = 0 keeps the rank test inert rather than re-deriving it.
+    verdict, _ = _derive_verdict(
+        check_results, report.input_check_results, False, 0, config
+    )
+    return verdict
 
 
 def run_diagnostic_suite(

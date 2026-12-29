@@ -453,8 +453,16 @@ Which gate produced the status is recorded in `failure_drivers` / `warning_drive
 the ladder: a `warning` whose only driver is `mean_shift` is NOT the calibrated conservative
 signal, and a `failed` whose only driver is `mean_shift` is `not_certified` rather than `invalid`
 -- "DO NOT REPORT the adjusted sandwich variance" would be a claim about the one quantity the SE
-band just confirmed. Reports pickled before these keys existed read exactly as they did before
+band did not find wrong. Reports pickled before these keys existed read exactly as they did before
 (every failure a variance failure).
+
+The drivers cannot say whether the SE comparison actually *concluded*: an unhealthy solver or an
+unevaluable band records no driver at all. So each re-solve check also records
+`variance_confirmed` -- true only when its solver was healthy, every target's ratio was evaluable
+and inside its band, and (for the exact check) no quantile shift fired. It does not move the
+verdict (a location-only failure on an inconclusive check is `not_certified` either way), but the
+mean-shift CAVEAT/NEXT STEP line quotes it as "the reported VARIANCE was confirmed", so the line is
+printed only when it holds -- see the verdict section below.
 
 ### 3c. What the re-solve checks cost, and the knobs that change it
 
@@ -853,16 +861,21 @@ operating characteristics the ADS-142 experiments measured for it (see the
   gates, or the `a_{j,l}` screen called for the bootstrap and it did not run. Empirically,
   every genuinely miscalibrated design landed here or in `invalid` rather than falsely
   certifying. Do not report as validated. **Also** a LOCATION-only failure: a re-solve check
-  whose `mean_shift_se` cleared its failing floor while its SE comparison passed. The Wald
-  interval is not supported (so not a pass), but the variance was verified (so not `invalid`),
-  and the remedy is named on the NEXT STEP line -- the ADR 0003 percentile refit bootstrap
-  re-centres the interval without touching the variance.
+  whose `mean_shift_se` cleared its failing floor while its SE comparison found nothing wrong
+  with the variance. The Wald interval is not supported (so not a pass), but the variance was
+  not impeached (so not `invalid`). When the off-centre estimate is the run's only obstacle --
+  the check confirmed the variance (`variance_confirmed`) and, with the location finding set
+  aside, the verdict would be `certified` or `conservative` -- the remedy is named on the NEXT
+  STEP line: the ADR 0003 percentile refit bootstrap re-centres the interval without touching the
+  variance. Otherwise that line is withheld, since re-centring alone would not certify the run.
 - `conservative` -- clean except that a calibrated conservatism signal fired (bootstrap
   below-band, or the influence `n_eff` floor): direction trustworthy, width likely inflated.
   The ADR 0003 percentile refit bootstrap is the interval-level remedy. A bootstrap `warning`
   driven ONLY by the mean-shift warn tier does not reach this rung: it says the interval is off
   centre, not that its width is inflated, so it leaves the verdict `certified` and surfaces as
-  a CAVEAT line instead.
+  a CAVEAT line instead. Because that line calls the interval "usable", it is printed only under
+  a verdict that says to report (`certified` or `conservative`): a warn-tier shift on a run held
+  back by anything else gets no CAVEAT line, only its own row in the check table.
 - `certified` -- everything gated passed. `verdict_basis` records how: `"bootstrap"` (the
   SE comparison ran and passed) or `"screen"` (a quiet run that never called for it).
 

@@ -3007,6 +3007,9 @@ def test_mean_shift_caveat_is_suppressed_when_a_variance_gate_also_fired():
                 ),
                 "failure_drivers": drivers,
                 "warning_drivers": [],
+                # What the check records alongside: its SE comparison concluded and passed
+                # exactly when no spread gate fired (the solver is healthy here).
+                "variance_confirmed": drivers == ["mean_shift"],
             },
         )
         return d.DiagnosticReport(
@@ -3047,19 +3050,27 @@ def test_mean_shift_caveat_is_suppressed_when_a_variance_gate_also_fired():
 # ---------------------------------------------------------------------------
 
 
-def _resolve_check(name, status, drivers, warning_drivers=()):
+def _resolve_check(
+    name, status, drivers, warning_drivers=(), variance_confirmed=None, shift=0.62
+):
+    # variance_confirmed defaults to what a healthy-solver check records: True exactly when no
+    # spread gate fired. Pass False to model an unhealthy solver or an unevaluable band, which
+    # record no driver at all.
+    if variance_confirmed is None:
+        variance_confirmed = not (set(drivers) | set(warning_drivers)) - {"mean_shift"}
     return _cr(
         name,
         status,
         {
-            "mean_shift_se": 0.62,
+            "mean_shift_se": shift,
             "mean_shift_threshold": 0.5,
             "mean_shift_warn_threshold": 0.3,
-            "mean_shift_failed": True,
-            "mean_shift_warned": True,
-            "mean_shift_worst_contrast_wald_coverage": d.wald_coverage_at_bias(0.62),
+            "mean_shift_failed": shift > 0.5,
+            "mean_shift_warned": shift > 0.3,
+            "mean_shift_worst_contrast_wald_coverage": d.wald_coverage_at_bias(shift),
             "failure_drivers": list(drivers),
             "warning_drivers": list(warning_drivers),
+            "variance_confirmed": variance_confirmed,
         },
     )
 
@@ -3296,3 +3307,360 @@ def test_failure_tier_message_uses_the_failure_wording():
     assert "systematically displaced" in failure
     assert "systematically displaced" not in warning
     assert "displaced (curvature-induced bias)" in warning
+
+
+# ---------------------------------------------------------------------------
+# 24. REGRESSION (PR #79, closer-look review): the mean-shift block must agree with the verdict
+#     printed above it. It was emitted from the re-solve checks' metrics alone, so a run whose
+#     verdict said DO NOT REPORT could still be told that its variance "was confirmed" and its
+#     interval "is usable" -- most directly when the quoted check's own solver was unhealthy.
+# ---------------------------------------------------------------------------
+
+
+def _report_with_verdict(check_results, input_check_results=None, tolerances_used=None):
+    report = d.DiagnosticReport(
+        classification="",
+        check_results={
+            "local_nonlinearity": _cr("local_nonlinearity", CheckStatuses.PASSED),
+            **check_results,
+        },
+        input_check_results=input_check_results or {},
+        metrics={},
+        tolerances_used=tolerances_used or {},
+        warnings=[],
+        monte_carlo_counts={},
+        target_labels=["theta_0"],
+        rank_diagnostics={},
+    )
+    config = d.DiagnosticConfig(**tolerances_used) if tolerances_used else None
+    report.verdict, report.verdict_basis = d._derive_verdict(
+        report.check_results,
+        report.input_check_results,
+        False,
+        1,
+        config or d.DiagnosticConfig(),
+    )
+    return report
+
+
+def _warn_tier(
+    name="multiplier_bootstrap", status=CheckStatuses.WARNING, shift=0.4, **kwargs
+):
+    # A warn-tier shift reads WARNING only on a check that confirmed the variance; one whose
+    # solver was unhealthy or band unevaluable reads INDETERMINATE with the same drivers.
+    return _resolve_check(name, status, [], ["mean_shift"], shift=shift, **kwargs)
+
+
+def _fail_tier(name="multiplier_bootstrap", **kwargs):
+    return _resolve_check(name, CheckStatuses.FAILED, ["mean_shift"], **kwargs)
+
+
+def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
+    monkeypatch,
+):
+    # The warn-tier fixture of test_multiplier_bootstrap_warns_on_a_location_only_mean_shift,
+    # with 3 of its 200 re-solves reported non-converged -- the float32 failure rate behind the
+    # two-cohort walkthrough's NOT CERTIFIED. 1.5% against the 1% target makes the bootstrap
+    # INDETERMINATE, and the summary used to print "the reported VARIANCE was confirmed ... a
+    # 95% Wald interval centred on this estimate is usable" directly under "NOT CERTIFIED --
+    # DO NOT REPORT the adjusted sandwich variance as validated".
+    real_batched = d.solve_exact_perturbations_batched
+    real_serial = d.solve_exact_perturbation
+    still_to_fail = [3]
+
+    def _fail_the_first_few(row):
+        if still_to_fail[0] > 0:
+            still_to_fail[0] -= 1
+            return dict(row, converged=False)
+        return row
+
+    monkeypatch.setattr(
+        d,
+        "solve_exact_perturbations_batched",
+        lambda *args, **kwargs: [
+            _fail_the_first_few(row) for row in real_batched(*args, **kwargs)
+        ],
+    )
+    monkeypatch.setattr(
+        d,
+        "solve_exact_perturbation",
+        lambda *args, **kwargs: _fail_the_first_few(real_serial(*args, **kwargs)),
+    )
+
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    w = math.sqrt(float(V_hat[0, 0]))
+    result = _run_scalar_bootstrap(
+        _narrow_bump_map(w, 0.55, 0.5),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+        ),
+    )
+    assert result.status == CheckStatuses.INDETERMINATE
+    assert result.metrics["num_converged_trials"] == result.metrics["num_trials"] - 3
+    # The drivers alone cannot tell this run from a healthy warn-tier one ...
+    assert result.metrics["warning_drivers"] == ["mean_shift"]
+    assert result.metrics["failure_drivers"] == []
+    # ... which is why the check now records whether its SE comparison concluded.
+    assert result.metrics["variance_confirmed"] is False
+
+    report = _report_with_verdict({"multiplier_bootstrap": result})
+    assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
+    assert d._verdict_next_step_lines(report) == []
+    summary = d.format_diagnostic_summary(report, color=False)
+    assert "VARIANCE was confirmed" not in summary
+    assert "is usable" not in summary
+
+
+def test_both_resolve_checks_record_whether_they_confirmed_the_variance():
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    w = math.sqrt(float(V_hat[0, 0]))
+    bootstrap = _run_scalar_bootstrap(
+        _narrow_bump_map(w, 0.55, 0.5),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+        ),
+    )
+    exact = _run_scalar_exact_check(
+        _bounded_even_bump_map(w, 0.80),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_exact_directions=15,
+            nonlinear_solver_max_iterations=200,
+            quantile_shift_tolerance_se=1e6,
+        ),
+    )
+    for result in (bootstrap, exact):
+        assert result.status == CheckStatuses.WARNING
+        assert result.metrics["variance_confirmed"] is True
+
+    # A check whose spread gate fired confirmed nothing, whatever else it found.
+    inflated = _run_scalar_bootstrap(
+        _bounded_even_bump_map(w, 1.10),
+        stacks,
+        B,
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+        ),
+    )
+    assert "se_ratio_above" in inflated.metrics["failure_drivers"]
+    assert inflated.metrics["variance_confirmed"] is False
+
+    # And the healthy warn-tier run still gets its caveat, under the CERTIFIED it earned.
+    report = _report_with_verdict({"multiplier_bootstrap": bootstrap})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    text = " ".join(d._verdict_next_step_lines(report))
+    assert text.startswith("CAVEAT") and "is usable" in text
+
+
+_INDETERMINATE_EXACT = _cr("exact_nonlinear_perturbation", CheckStatuses.INDETERMINATE)
+_FAILED_ELSEWHERE = _cr("exploration_and_weights", CheckStatuses.FAILED)
+_SKIPPED_INPUT = {"input_check": _cr("input_check", CheckStatuses.INDETERMINATE)}
+
+
+@pytest.mark.parametrize(
+    ("check_results", "input_check_results", "expected_verdict"),
+    [
+        pytest.param(
+            {
+                "multiplier_bootstrap": _warn_tier(
+                    status=CheckStatuses.INDETERMINATE, variance_confirmed=False
+                )
+            },
+            {},
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            id="warn tier on a check that confirmed nothing",
+        ),
+        pytest.param(
+            {
+                "multiplier_bootstrap": _warn_tier(),
+                "exact_nonlinear_perturbation": _INDETERMINATE_EXACT,
+            },
+            {},
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            id="warn tier, other re-solve check indeterminate",
+        ),
+        pytest.param(
+            {"multiplier_bootstrap": _warn_tier()},
+            _SKIPPED_INPUT,
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            id="warn tier, input check skipped",
+        ),
+        pytest.param(
+            {"multiplier_bootstrap": _warn_tier(), "exploration": _FAILED_ELSEWHERE},
+            {},
+            DiagnosticVerdicts.INVALID,
+            id="warn tier, another check failed",
+        ),
+        pytest.param(
+            {"multiplier_bootstrap": _fail_tier(variance_confirmed=False)},
+            {},
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            id="fail tier on a check that confirmed nothing",
+        ),
+        pytest.param(
+            {
+                "multiplier_bootstrap": _fail_tier(),
+                "exact_nonlinear_perturbation": _INDETERMINATE_EXACT,
+            },
+            {},
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            id="fail tier, other re-solve check indeterminate",
+        ),
+        pytest.param(
+            {"multiplier_bootstrap": _fail_tier()},
+            _SKIPPED_INPUT,
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            id="fail tier, input check skipped",
+        ),
+        pytest.param(
+            {"multiplier_bootstrap": _fail_tier(), "exploration": _FAILED_ELSEWHERE},
+            {},
+            DiagnosticVerdicts.INVALID,
+            id="fail tier, another check failed",
+        ),
+    ],
+)
+def test_mean_shift_block_is_withheld_when_it_would_contradict_the_verdict(
+    check_results, input_check_results, expected_verdict
+):
+    report = _report_with_verdict(check_results, input_check_results)
+    assert report.verdict == expected_verdict
+    assert d._verdict_next_step_lines(report) == []
+
+
+@pytest.mark.parametrize(
+    ("check_results", "expected_verdict", "lead", "phrase"),
+    [
+        pytest.param(
+            {"multiplier_bootstrap": _warn_tier()},
+            DiagnosticVerdicts.CERTIFIED,
+            "CAVEAT",
+            "is usable",
+            id="warn tier alone",
+        ),
+        pytest.param(
+            {
+                "multiplier_bootstrap": _warn_tier(),
+                "influence_concentration": _cr(
+                    "influence_concentration", CheckStatuses.WARNING
+                ),
+            },
+            DiagnosticVerdicts.CONSERVATIVE,
+            "CAVEAT",
+            "is usable",
+            id="warn tier under a conservative verdict",
+        ),
+        pytest.param(
+            {"multiplier_bootstrap": _fail_tier()},
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            "NEXT STEP",
+            "is not supported as-is",
+            id="fail tier alone",
+        ),
+        pytest.param(
+            {
+                "multiplier_bootstrap": _fail_tier(),
+                "influence_concentration": _cr(
+                    "influence_concentration", CheckStatuses.WARNING
+                ),
+            },
+            DiagnosticVerdicts.NOT_CERTIFIED,
+            "NEXT STEP",
+            "is not supported as-is",
+            id="fail tier, conservative once re-centred",
+        ),
+    ],
+)
+def test_mean_shift_block_is_kept_where_it_agrees_with_the_verdict(
+    check_results, expected_verdict, lead, phrase
+):
+    report = _report_with_verdict(check_results)
+    assert report.verdict == expected_verdict
+    text = " ".join(d._verdict_next_step_lines(report))
+    assert text.startswith(lead)
+    assert phrase in text
+
+
+def test_a_location_only_exact_check_leaves_the_missing_bootstrap_next_step_in_place():
+    # The exact check failed only its mean shift, but the a_{j,l} screen also called for the
+    # bootstrap and it never ran. Re-centring alone would not certify this run, so the location
+    # block stands aside for the NEXT STEP that would: turning the bootstrap on.
+    local = _cr(
+        "local_nonlinearity",
+        CheckStatuses.PASSED,
+        {
+            "headline_radius": 1.0,
+            "per_radius": {1.0: {"a_by_target": {"theta_0": {"max": 0.2}}}},
+        },
+    )
+    report = _report_with_verdict(
+        {
+            "local_nonlinearity": local,
+            "exact_nonlinear_perturbation": _fail_tier("exact_nonlinear_perturbation"),
+        },
+        tolerances_used=dataclasses.asdict(
+            d.DiagnosticConfig(multiplier_bootstrap="off")
+        ),
+    )
+    assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
+    text = " ".join(d._verdict_next_step_lines(report))
+    assert 'multiplier_bootstrap="auto"' in text
+    assert "re-centres" not in text
+
+
+def test_a_failing_tier_finding_is_quoted_ahead_of_a_larger_warn_tier_one():
+    # The checks' thresholds differ with their null bands, so a larger shift can sit in one
+    # check's warn tier while a smaller one fails the other. The failure set the verdict, so it
+    # is the one to quote; ranking on size alone picked the warn-tier shift, whose "usable" the
+    # verdict check would then withhold, leaving the run with no block at all.
+    exact = _warn_tier("exact_nonlinear_perturbation", shift=0.7)
+    exact.metrics.update(mean_shift_failed=False, mean_shift_threshold=0.8)
+    report = _report_with_verdict(
+        {
+            "exact_nonlinear_perturbation": exact,
+            "multiplier_bootstrap": _fail_tier(shift=0.55),
+        }
+    )
+    assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
+    text = " ".join(d._verdict_next_step_lines(report))
+    assert text.startswith("NEXT STEP")
+    assert "by multiplier_bootstrap" in text and "0.55 SE" in text
+
+
+def test_reports_without_the_variance_confirmed_flag_fall_back_to_the_status():
+    # Reports written by earlier revisions of this PR carry the drivers but not the flag. A
+    # mean-shift-only WARNING still vouches for the variance -- both checks reach it only with a
+    # healthy solver and every gate evaluable -- so its caveat survives. A FAILED status vouches
+    # for nothing, so the failing-tier NEXT STEP is withheld rather than claim a confirmation
+    # that was never recorded.
+    warn = _warn_tier()
+    del warn.metrics["variance_confirmed"]
+    report = _report_with_verdict({"multiplier_bootstrap": warn})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    assert d._verdict_next_step_lines(report)
+
+    fail = _fail_tier()
+    del fail.metrics["variance_confirmed"]
+    report = _report_with_verdict({"multiplier_bootstrap": fail})
+    assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
+    assert d._verdict_next_step_lines(report) == []
+
+
+def test_the_verdict_key_places_a_location_only_failure_under_not_certified():
+    # A location-only failure shows a [fail] mean-shift row under a NOT CERTIFIED verdict. The key
+    # said NOT CERTIFIED meant "nothing measured a problem" and INVALID meant "one of the [fail]
+    # criteria above", so it contradicted the rows it was explaining.
+    not_certified = d._VERDICT_KEY_CAUSES[DiagnosticVerdicts.NOT_CERTIFIED]
+    invalid = d._VERDICT_KEY_CAUSES[DiagnosticVerdicts.INVALID]
+    assert "nothing measured a problem," not in not_certified
+    assert "mean shift" in not_certified
+    assert "other than a mean shift on its own" in invalid

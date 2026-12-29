@@ -379,7 +379,10 @@ a bias of the estimate in units of its own SE, so a nominal-95% interval centred
 and the run can still be `certified` -- the variance was verified, the interval is merely off
 centre, and the CAVEAT line says by how much. Above the failing floor it reads `failed`, but a
 mean-shift-ONLY failure gives `not_certified`, not `invalid`: see the verdict section of
-`docs/diagnostics.md`.
+`docs/diagnostics.md`. The CAVEAT/NEXT STEP line appears only when it agrees with the verdict
+above it and the check it quotes actually confirmed the variance (`variance_confirmed`): a
+mean shift measured by a bootstrap whose re-solves failed too often to trust is reported in that
+check's row, not as "the reported VARIANCE was confirmed".
 
 **`check_multiplier_bootstrap`** (see `docs/diagnostics.md` section 3b) reuses the same
 continuation machinery to re-solve the equation under frozen-score multiplier-bootstrap draws

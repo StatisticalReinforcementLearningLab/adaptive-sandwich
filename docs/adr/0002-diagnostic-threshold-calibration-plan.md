@@ -965,7 +965,7 @@ linearized draws. On the two-cohort design both readings fell below the warn lev
 runs at every n, including 5,000, and the reading-alone location gate moved 14 of the 889
 verdicts to NOT CERTIFIED, 13 of whose intervals covered.
 
-Both gates therefore judge a one-sided upper confidence bound on their reading, at
+The tail gates therefore judge a one-sided upper confidence bound on their reading, at
 `confidence_level` (95%), from re-reading it on `tail_coverage_resamples` (200) resamples of the
 ensemble's perturbations, a direction's two signs drawn together (`_tail_coverage_readings`). A
 gate fires at a level only when the bound is below it. Where a reading is exact on every sample
@@ -975,53 +975,92 @@ and the bound is the reading, so nothing is lost there. Synthetic ensembles, 200
 antithetic pairs; `tau` is independent noise added to each re-solve, in SE units; each cell gives
 the share of ensembles at the warn tier only, then at the fail tier:
 
-| distortion (true coverage of the reported interval) | draws | `tau` | location gate: reading -> bound (% warn / % fail) | shape gate: reading -> bound (% warn / % fail) |
-| --- | --- | --- | --- | --- |
-| none (95%) | 200 | 0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
-| none | 200 | 0.2 | 5/0 -> 0/0 | 17/0 -> 1/0 |
-| none | 200 | 0.3 | 5/0 -> 0/0 | 23/1 -> 1/0 |
-| none | 30 | 0.2 | 1/0 -> 0/0 | 19/8 -> 0/0 |
-| spread x1.12 (92.0%) | 200 | 0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
-| rigid shift 0.5 SE (92.1%) | 200 | 0 | 98/2 -> 100/0 | 0/0 -> 0/0 |
-| rigid shift 0.7 SE (89.2%) | 200 | 0 | 0/100 -> 0/100 | 0/0 -> 0/0 |
-| rigid shift 0.7 SE | 200 | 0.2 | 10/90 -> 43/46 | 21/0 -> 0/0 |
-| Copilot's tail bends (92.9%) | 200 | 0 | 100/0 -> 100/0 | 0/0 -> 0/0 |
-| Copilot's tail bends | 200 | 0.2 | 62/16 -> 21/0 | 12/0 -> 0/0 |
-| Copilot's tail bends | 30 | 0 | 96/0 -> 52/0 | 0/0 -> 0/0 |
-| centred quadratic `x + 0.3(x^2 - 1)` (93.9%) | 200 | 0 | 91/0 -> 30/0 | 0/0 -> 0/0 |
-| Copilot's step at unit SD (89.5%) | 200 | 0 | 0/0 -> 0/0 | 0/100 -> 13/86 |
-| Copilot's step at unit SD | 200 | 0.2 | 4/0 -> 0/0 | 1/99 -> 8/90 |
-| Copilot's step at unit SD | 30 | 0 | 0/0 -> 0/0 | 12/60 -> 3/0 |
-| Copilot's step at unit SD | 30 | 0.2 | 4/0 -> 0/0 | 13/68 -> 10/6 |
-| Laplace at unit SD (93.7%) | 200 | 0 | 0/0 -> 0/0 | 64/2 -> 23/0 |
-| Laplace at unit SD | 30 | 0 | 0/0 -> 0/0 | 43/32 -> 26/0 |
+| distortion (true coverage of the reported interval) | draws | `tau` | location gate: reading -> bound (% warn / % fail) | shape gate: reading -> bound (% warn / % fail) | total gate: reading -> bound (% warn / % fail) |
+| --- | --- | --- | --- | --- | --- |
+| none (95%) | 200 | 0 | 0/0 -> 0/0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
+| none | 200 | 0.2 | 3/0 -> 0/0 | 20/2 -> 2/0 | 14/0 -> 2/0 |
+| none | 200 | 0.3 | 8/0 -> 0/0 | 22/3 -> 0/0 | 18/2 -> 0/0 |
+| none | 30 | 0.2 | 6/0 -> 0/0 | 22/10 -> 0/0 | 20/7 -> 0/0 |
+| spread x1.12 (92.0%) | 200 | 0 | 0/0 -> 0/0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
+| rigid shift 0.5 SE (92.1%) | 200 | 0 | 98/2 -> 100/0 | 0/0 -> 0/0 | 97/3 -> 100/0 |
+| rigid shift 0.7 SE (89.2%) | 200 | 0 | 0/100 -> 0/100 | 0/0 -> 0/0 | 0/100 -> 0/100 |
+| rigid shift 0.7 SE | 200 | 0.2 | 5/95 -> 40/52 | 20/0 -> 0/0 | 0/100 -> 18/82 |
+| Copilot's tail bends (92.9%) | 200 | 0 | 100/0 -> 100/0 | 0/0 -> 0/0 | 100/0 -> 100/0 |
+| Copilot's tail bends | 200 | 0.2 | 64/16 -> 22/0 | 6/0 -> 0/0 | 78/5 -> 18/0 |
+| Copilot's tail bends | 30 | 0 | 93/0 -> 48/0 | 0/0 -> 0/0 | 78/0 -> 14/0 |
+| centred quadratic `x + 0.3(x^2 - 1)` (93.9%) | 200 | 0 | 91/0 -> 30/0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
+| Copilot's step at unit SD (89.5%) | 200 | 0 | 0/0 -> 0/0 | 0/100 -> 13/86 | 0/100 -> 13/86 |
+| Copilot's step at unit SD | 200 | 0.2 | 4/0 -> 0/0 | 1/99 -> 12/88 | 1/99 -> 12/88 |
+| Copilot's step at unit SD | 30 | 0 | 0/0 -> 0/0 | 14/61 -> 4/0 | 14/61 -> 4/0 |
+| Copilot's step at unit SD | 30 | 0.2 | 2/0 -> 0/0 | 16/70 -> 14/4 | 18/68 -> 15/4 |
+| Laplace at unit SD (93.7%) | 200 | 0 | 0/0 -> 0/0 | 64/2 -> 23/0 | 64/2 -> 23/0 |
+| Laplace at unit SD | 30 | 0 | 0/0 -> 0/0 | 34/35 -> 24/0 | 34/35 -> 24/0 |
+| Copilot's off-centre heavier tails (91.5%) | 200 | 0 | 100/0 -> 100/0 | 100/0 -> 88/0 | 0/100 -> 4/96 |
+| Copilot's off-centre heavier tails | 200 | 0.2 | 56/29 -> 26/0 | 54/12 -> 16/0 | 22/78 -> 75/16 |
+| Copilot's off-centre heavier tails | 30 | 0 | 92/8 -> 100/0 | 57/7 -> 0/0 | 10/90 -> 56/44 |
 
 At the bootstrap's 200 draws the bounds keep the large distortions in this table: the step at
-unit standard deviation (flagged on 98-99% of ensembles), a rigid shift of 0.7 SE, the tail bends
+unit standard deviation (flagged on 99-100% of ensembles), a rigid shift of 0.7 SE, the tail bends
 without noise. They give up borderline cases -- the Laplace shape and the centred quadratic sit
 within a point of the warn level -- and most of the tail bends once the re-solves scatter. At the
 exact check's 30 draws the shape gate barely fires even on the step, which 30 draws cannot tell
-from chance. Under noise alone the bounds reached the warn tier on at most 1% of ensembles and
-the fail tier on none, against up to 27% for the readings. Neither tail gate reads spread: a
+from chance. Under noise alone the bounds reached the warn tier on at most 2% of ensembles and
+the fail tier on none, against up to 32% for the readings. Neither tail gate reads spread: a
 spread of 1.12 times the SE, which costs the interval three points, is the SE-ratio band's to
 judge, and at 200 draws that band reaches 1.14.
+
+**Location and shape together, and three smaller gaps.** Copilot's review of the bound found that
+the two tail readings, each isolating one cause, can both stay above the failing level while the
+causes together do not. Re-solves a little off centre with tails a little heavy --
+`0.88 N(0, 0.8^2) + 0.06 N(+/-2, 0.4^2)` rescaled to unit standard deviation and displaced 0.49
+SE -- read 92.9% for location and 93.2% for shape, so each only warned and the run stayed
+CERTIFIED with two caveats, while the reported interval covers 91.5% of them, below the 92.1%
+failing level. Both checks now also record `wald_total_by_target`, a tail-TOTAL reading
+(`_implied_wald_total_coverage`): the re-solves rescaled, about the estimate, to the linearized
+draws' standard deviation, and the coverage +/-1.96 keeps over them on the same quantile
+matching. A change of spread stays with the SE-ratio band; a displacement and the tails' shape
+both count. It equals the tail-location reading under any affine map and the tail-shape reading
+under any odd map, so it adds a finding only for a combination, and it is judged at the same
+resampled bound and levels. It has no driver of its own: where the tail-shape gate fires at the
+same tier, the shape accounts for the shortfall (a width finding); otherwise the shape alone is
+not short at that tier with confidence, so what takes the total below the level is where the
+interval sits, and it is a location finding (`wald_coverage`: NOT CERTIFIED at the failing tier,
+a CAVEAT line at the warning tier). The table's last three rows are Copilot's case: at 200 draws
+the total gate flags every ensemble without noise (96% at the failing tier) and 91% with
+`tau = 0.2`, where the other two gates fail none. Elsewhere in the table it tracks the gate for the
+one cause present -- identical under an odd map, and under a rigid shift at least as sensitive
+(the 0.7 SE shift with noise, about 89% coverage, fails on 82% of ensembles against the location
+gate's 52%) -- and under noise alone it reached the warn tier on at most 2% of ensembles.
+
+The same review found three smaller gaps, now closed. A tail gate passed when one target had a
+bound and another, with a reading, had none (too few usable resamples): a gate is now evaluable
+only when every target with a reading has a bound, and still fails or warns on the others. The
+mean shift's coverage figure, in its finding and in the CAVEAT line, was offered as the worst
+contrast's coverage and every target's floor, which holds only for a rigid shift of a normal
+distribution with the reported SE -- and a quiet tail gate, judged at its upper bound, does not
+establish that: both now state the assumption. And the failing tier's "re-centre it" NEXT STEP,
+which asks what the verdict would be with the location failures set aside, read a set-aside check
+as PASSED whenever its SE comparison had confirmed the variance, even with a tail gate that could
+not be evaluated (as with `tail_coverage_resamples=1`), which the ladder holds at INDETERMINATE.
+The set-aside check is now PASSED only when every one of its gates was evaluable.
 
 Validation, re-read offline from saved bootstrap draws on the same two designs -- the
 two-cohort design now also at n=250 and n=500, and the mixed-effects design over all 140 seeds.
 The reading-alone rates are the same draws read without the bound; runs are those on which the
 bootstrap ran:
 
-| design | runs | readings below the warn level (location / shape) | bounds at warn / fail (location) | bounds at warn / fail (shape) | verdicts changed |
-| --- | --- | --- | --- | --- | --- |
-| two-cohort, learned policy, n=250 | 291 | 15.5% / 18.2% | 2 / 1 | 2 / 0 | 0 |
-| two-cohort, learned policy, n=500 | 298 | 18.5% / 16.4% | 1 / 0 | 1 / 0 | 0 |
-| two-cohort, learned policy, n=1,000 | 200 | 13.5% / 18.0% | 2 / 0 | 2 / 0 | 0 |
-| two-cohort, learned policy, n=5,000 | 100 | 15.0% / 12.0% | 0 / 0 | 0 / 0 | 0 |
-| mixed-effects (above), n=100, `multiplier_bootstrap="always"` | 140 | 12.1% / 12.9% | 0 / 0 | 0 / 0 | 0 |
+| design | runs | readings below the warn level (location / shape / total) | bounds at warn / fail (location) | bounds at warn / fail (shape) | bounds at warn / fail (total) | verdicts changed |
+| --- | --- | --- | --- | --- | --- | --- |
+| two-cohort, learned policy, n=250 | 291 | 15.5% / 18.2% / 18.9% | 2 / 1 | 2 / 0 | 2 / 0 | 0 |
+| two-cohort, learned policy, n=500 | 298 | 18.5% / 16.4% / 19.5% | 1 / 0 | 1 / 0 | 0 / 0 | 0 |
+| two-cohort, learned policy, n=1,000 | 200 | 13.5% / 18.0% / 17.5% | 2 / 0 | 2 / 0 | 4 / 0 | 0 |
+| two-cohort, learned policy, n=5,000 | 100 | 15.0% / 12.0% / 8.0% | 0 / 0 | 0 / 0 | 0 / 0 | 0 |
+| mixed-effects (above), n=100, `multiplier_bootstrap="always"` | 140 | 12.1% / 12.9% / 11.4% | 0 / 0 | 0 / 0 | 0 / 0 | 0 |
 
-On the two-cohort design the adjusted interval covered 94.0-94.6% of the true value at every
-n, and on the mixed-effects design 95.0% of the pool mean, so neither has undercoverage for the
-gates to find, and they find none.
+Counts at warn are of the warn tier only. On the two-cohort design the adjusted interval covered
+94.0-94.6% of the true value at every n, and on the mixed-effects design 95.0% of the pool mean,
+so neither has undercoverage for the gates to find, and they find none: the six tail-total
+warnings, like the other gates' warnings, add a CAVEAT line without moving a verdict.
 
 **Caveats.** The floors' recalibration rests on one design at n=100 plus the stored ADS-142
 cells, whose values predate the complete-pairs fix, and the only cell with known undercoverage,
@@ -1034,7 +1073,11 @@ choice of tolerance rather than a calibration against outcomes. No validation de
 so whether either gate singles out real undercoverage is untested; what the validation shows is
 that with their bounds they stay quiet where nothing is wrong, and the synthetic table that they
 still fire on large distortions. The bound's confidence level and resample count are defaults,
-not calibrated choices, and its power at few draws is low by construction.
+not calibrated choices, and its power at few draws is low by construction. The tail-total
+reading's routing -- a location finding unless the tail-shape gate fires at the same tier --
+attributes a combined shortfall to where the interval sits; near a level, where the shape's bound
+sits just above it and the total's just below, a shortfall that is mostly shape can be reported
+as a location one, which changes the advice (re-centre) but not whether the run is reported.
 A location-only
 bootstrap *failure* on the mean shift alone is still not reachable with the bump-map fixture
 family -- a bounded even bump big enough to displace the mean by 0.5 SE inflates the SD ~30% on

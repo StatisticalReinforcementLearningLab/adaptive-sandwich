@@ -1963,7 +1963,8 @@ def _joint_se_gain(V_L: np.ndarray, M: np.ndarray, rank_tolerance: float) -> flo
     ||V_L^{-1/2} M||_2 -- the most a unit vector through M can move the targets, in their joint
     (Mahalanobis) SE metric -- or NaN when V_L cannot be inverted safely: a non-finite entry, or
     an eigenvalue at or below rank_tolerance times the largest (the suite's own rank criterion;
-    see joint_mahalanobis_correction).
+    see joint_mahalanobis_correction). For a vector M this is the vector's own length in that
+    metric, which is how _mean_shift_se uses it.
 
     Built from V_L's actual eigenvalues. matrix_inv_sqrt clips them at an absolute 1e-12, so for
     a target whose variance is below that it understates the gain -- 100-fold at a variance of
@@ -2841,9 +2842,8 @@ def _mean_shift_se(
     The LOCATION statistic b_L = ||V_L^{-1/2} mean_j(z_j)|| of both re-solve checks: the average
     of _mean_shift_ensemble's rows, in the targets' joint (Mahalanobis) SE metric. NaN -- which
     _evaluate_mean_shift_gate reads as a gate that could not be evaluated, never as a pass --
-    when there are no rows, or when V_L cannot be inverted safely: a non-finite entry, or an
-    eigenvalue at or below rank_tolerance times the largest (the suite's own rank criterion; see
-    joint_mahalanobis_correction).
+    when there are no rows, or when V_L cannot be inverted safely (see _joint_se_gain, which does
+    the whitening).
 
     Whitened with V_L's actual eigenvalues, so that b_L does not depend on the units a target is
     reported in. matrix_inv_sqrt clips them at an absolute 1e-12, which understates b_L by
@@ -2852,19 +2852,12 @@ def _mean_shift_se(
     displacement of a whole SE read as 0.01 SE and passed the gate.
     """
     rows = np.asarray(mean_shift_rows, dtype=np.float64)
-    V_L = np.asarray(V_L, dtype=np.float64)
-    if rows.shape[0] == 0 or V_L.size == 0 or not np.all(np.isfinite(V_L)):
+    if rows.shape[0] == 0:
         return math.nan
     try:
-        eigvals, eigvecs = np.linalg.eigh(0.5 * (V_L + V_L.T))
+        return _joint_se_gain(V_L, rows.mean(axis=0), rank_tolerance)
     except np.linalg.LinAlgError:
         return math.nan
-    max_eig = float(eigvals[-1])
-    if not (max_eig > 0 and eigvals[0] > rank_tolerance * max_eig):
-        return math.nan
-    whitened_mean = (eigvecs / np.sqrt(eigvals)).T @ rows.mean(axis=0)
-    b_L = float(np.linalg.norm(whitened_mean))
-    return b_L if math.isfinite(b_L) else math.nan
 
 
 def _mean_shift_null_upper(

@@ -2570,12 +2570,30 @@ def verify_analysis_df_summary_satisfactory(
     theta_dim,
     suppress_interactive_data_checks,
 ):
+    """
+    Describe the study the analysis DataFrame reflects and ask the user to confirm it.
 
+    Every figure is taken over the active rows. Policy numbers are read by the same convention
+    as everywhere else in the package: a negative number is a fallback policy, the smallest
+    nonnegative number is the initial policy (0 is recommended but not required), and every
+    larger number is a policy produced by an update. "Policy updates" is therefore the number
+    of distinct policy numbers above the initial one, which is the number of betas
+    helper_functions.construct_beta_index_by_policy_num_map indexes.
+    """
     active_df = analysis_df[analysis_df[active_col_name] == 1]
     num_subjects = active_df[subject_id_col_name].nunique()
-    num_non_initial_or_fallback_policies = active_df[
-        active_df[policy_num_col_name] > 0
-    ][policy_num_col_name].nunique()
+    non_fallback_policy_nums = active_df.loc[
+        active_df[policy_num_col_name] >= 0, policy_num_col_name
+    ]
+    # NaN when every active row used a fallback policy. Every comparison with NaN is False, so
+    # the two counts that use it are then 0.
+    initial_policy_num = non_fallback_policy_nums.min()
+    # Above the INITIAL policy number, not above 0. Until 2026-12-29 this counted the positive
+    # policy numbers, so a study whose initial policy is numbered 1 had it reported as an
+    # update: 49 updates were summarized as "50 policy updates".
+    num_policy_updates = non_fallback_policy_nums[
+        non_fallback_policy_nums > initial_policy_num
+    ].nunique()
     num_decision_times_with_fallback_policies = len(
         active_df[active_df[policy_num_col_name] < 0]
     )
@@ -2589,11 +2607,8 @@ def verify_analysis_df_summary_satisfactory(
     ).sum()
     min_action_prob = active_df[action_prob_col_name].min()
     max_action_prob = active_df[action_prob_col_name].max()
-    min_non_fallback_policy_num = active_df[active_df[policy_num_col_name] >= 0][
-        policy_num_col_name
-    ].min()
     num_data_points_before_first_update = len(
-        active_df[active_df[policy_num_col_name] == min_non_fallback_policy_num]
+        active_df[active_df[policy_num_col_name] == initial_policy_num]
     )
 
     median_action_probabilities = (
@@ -2646,7 +2661,7 @@ def verify_analysis_df_summary_satisfactory(
     confirm_input_check_result(
         f"\nYou provided an analysis DataFrame reflecting a study with"
         f"\n* {num_subjects} subjects"
-        f"\n* {num_non_initial_or_fallback_policies} policy updates"
+        f"\n* {num_policy_updates} policy updates"
         f"\n* {num_decision_times} decision times, for an average of {avg_decisions_per_subject}"
         f" decisions per subject"
         f"\n* RL parameters of dimension {beta_dim} per update"

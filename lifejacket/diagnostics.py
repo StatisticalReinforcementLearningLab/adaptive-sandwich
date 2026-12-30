@@ -26,7 +26,6 @@ from .helper_functions import (
     clopper_pearson_upper_bound,
     compute_row_chunked_jacobian,
     get_radon_nikodym_weight,
-    matrix_inv_sqrt,
     resolve_jacobian_row_chunk_size,
 )
 
@@ -2835,6 +2834,39 @@ def _mean_shift_ensemble(
     return rows[keep] if rows.size else rows, pattern
 
 
+def _mean_shift_se(
+    V_L: np.ndarray, mean_shift_rows: np.ndarray, rank_tolerance: float
+) -> float:
+    """
+    The LOCATION statistic b_L = ||V_L^{-1/2} mean_j(z_j)|| of both re-solve checks: the average
+    of _mean_shift_ensemble's rows, in the targets' joint (Mahalanobis) SE metric. NaN -- which
+    _evaluate_mean_shift_gate reads as a gate that could not be evaluated, never as a pass --
+    when there are no rows, or when V_L cannot be inverted safely: a non-finite entry, or an
+    eigenvalue at or below rank_tolerance times the largest (the suite's own rank criterion; see
+    joint_mahalanobis_correction).
+
+    Whitened with V_L's actual eigenvalues, so that b_L does not depend on the units a target is
+    reported in. matrix_inv_sqrt clips them at an absolute 1e-12, which understates b_L by
+    sqrt(variance / 1e-12) for a target whose variance is below that -- an SE under 1e-6, e.g.
+    the coefficient on a covariate measured in large units. At a variance of 1e-16 a
+    displacement of a whole SE read as 0.01 SE and passed the gate.
+    """
+    rows = np.asarray(mean_shift_rows, dtype=np.float64)
+    V_L = np.asarray(V_L, dtype=np.float64)
+    if rows.shape[0] == 0 or V_L.size == 0 or not np.all(np.isfinite(V_L)):
+        return math.nan
+    try:
+        eigvals, eigvecs = np.linalg.eigh(0.5 * (V_L + V_L.T))
+    except np.linalg.LinAlgError:
+        return math.nan
+    max_eig = float(eigvals[-1])
+    if not (max_eig > 0 and eigvals[0] > rank_tolerance * max_eig):
+        return math.nan
+    whitened_mean = (eigvecs / np.sqrt(eigvals)).T @ rows.mean(axis=0)
+    b_L = float(np.linalg.norm(whitened_mean))
+    return b_L if math.isfinite(b_L) else math.nan
+
+
 def _mean_shift_null_upper(
     null_bands: dict[str, float],
     mean_shift_pattern: Sequence[tuple[float, int]],
@@ -3112,18 +3144,7 @@ def check_exact_nonlinear_perturbations(
         mean_shift_rows, mean_shift_pattern = _mean_shift_ensemble(
             z_nonlinear, converged_pattern, config.paired_directions
         )
-        try:
-            b_L = (
-                float(
-                    np.linalg.norm(
-                        matrix_inv_sqrt(V_L_lin) @ (np.mean(mean_shift_rows, axis=0))
-                    )
-                )
-                if len(mean_shift_rows)
-                else math.nan
-            )
-        except np.linalg.LinAlgError:
-            b_L = math.nan
+        b_L = _mean_shift_se(V_L_lin, mean_shift_rows, config.rank_tolerance)
         quantile_shifts: dict[str, dict[str, float]] = {}
         for idx, label in enumerate(target_labels):
             lin_col = z_linear[:, idx]
@@ -3688,18 +3709,7 @@ def check_multiplier_bootstrap(
         mean_shift_rows, mean_shift_pattern = _mean_shift_ensemble(
             z, converged_pattern, config.paired_directions
         )
-        try:
-            b_L = (
-                float(
-                    np.linalg.norm(
-                        matrix_inv_sqrt(V_L) @ np.mean(mean_shift_rows, axis=0)
-                    )
-                )
-                if len(mean_shift_rows)
-                else math.nan
-            )
-        except np.linalg.LinAlgError:
-            b_L = math.nan
+        b_L = _mean_shift_se(V_L, mean_shift_rows, config.rank_tolerance)
     else:
         bootstrap_se = np.full(len(target_labels), math.nan)
         se_ratio_by_target = {label: math.nan for label in target_labels}

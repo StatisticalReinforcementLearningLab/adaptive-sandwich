@@ -81,23 +81,31 @@ def assert_real_run_output_as_expected(test_file_path, relative_path_to_output_d
             lambda: pd.testing.assert_frame_equal(observed_study_df, expected_study_df),
         )
 
+        # A note on the tolerances below.  These results are computed in float32, and
+        # their last few bits depend on the CPU model the run lands on, which is why CI
+        # and a Mac disagree: one commit gives byte-identical output on two runners
+        # with the same CPU model and slightly different output on another model,
+        # whatever the OS image.  (Measured on GitHub's EPYC 7763, EPYC 9V74, EPYC 9V45
+        # and Xeon 6975P-C runners and an Apple silicon Mac.)  That rounding error
+        # scales with the array an entry belongs to, not with the entry itself, so a
+        # relative tolerance alone asks more of a near-zero entry than float32 can
+        # deliver, and raising it until that entry passes loosens every other entry
+        # with it.  Hence a relative tolerance paired with an absolute one sized to
+        # each array.
+
         # Check that we have the same theta estimate in both cases.
         _check(
             "theta_est",
             lambda: np.testing.assert_allclose(
                 observed_analysis_dict["theta_est"],
                 expected_analysis_dict["theta_est"],
-                # Bumped from rtol=1e-6 after
-                # test_RL_center_1_inf_center_1_steep_3_incremental_2_decs_btw_update
-                # and its _previous_betas_given variant started failing in CI
-                # (ubuntu-latest) but not locally (macOS) -- cross-platform
-                # float32 reassociation noise (observed: ~4e-9 absolute, ~2e-6
-                # relative), the same class of noise the joint_meat_matrix
-                # comparison below already documents, just not previously seen
-                # on this check. rtol=1e-5 keeps ~5x margin over the observed
-                # noise while staying far tighter than joint_meat_matrix's
-                # rtol=1e-2.
-                rtol=1e-5,
+                # theta_est is O(1) (largest component about 0.66), so atol=1e-6
+                # allows every component about what rtol allows the largest one.
+                # The component that fails rtol=1e-6 on its own is 0.002, and is
+                # 5.8e-9 from its stored value; the largest difference in any
+                # component, on any of those CPUs, is 1.2e-8.
+                rtol=1e-6,
+                atol=1e-6,
             ),
         )
 
@@ -138,21 +146,21 @@ def assert_real_run_output_as_expected(test_file_path, relative_path_to_output_d
             lambda: np.testing.assert_allclose(
                 observed_debug_pieces_dict["joint_meat_matrix"],
                 expected_debug_pieces_dict["joint_meat_matrix"],
-                # This comparison has needed repeated tolerance bumps over time
-                # (see git history) to absorb float32 reassociation noise that
-                # differs between CI's linux/x86_64 runner and other platforms --
-                # the final sandwich variance estimates below use much tighter
-                # tolerances and remain unaffected; theta_est above needed the
-                # same kind of bump too (see its own comment). Bumped again from
-                # rtol=1e-3 to 1e-2 after observing 0.00238 relative difference
-                # in CI -- likely larger than theta_est's gap because this is
-                # differentiated through the hard-clip policy
-                # (sigmoid_LS_hard_clip), whose derivative has a discontinuity
-                # right at the clip boundary (lclip=0.1/uclip=0.9): a near-boundary
-                # decision landing on different sides of that kink on Linux vs.
-                # macOS produces a much larger gradient-side gap than a plain
-                # forward-value gap like theta_est's.
-                rtol=1e-2,
+                # The meat's entries run from about 2e-4 to 27, and a near-zero
+                # entry is an average of products on the diagonal's scale that
+                # nearly cancel, so its rounding error is on that scale too.  On
+                # those CPUs no entry M_ij is further from its stored value than
+                # 9.3e-7 * sqrt(M_ii * M_jj), about 8 float32 epsilons.  atol=1e-4
+                # allows nine to ten times that at every entry of every stored
+                # matrix (2e-5 would allow about twice), and it outweighs rtol
+                # only where |M_ij| < 0.1.
+                #
+                # The entry behind the largest relative difference seen in CI
+                # (0.0024, which rtol=1e-3 fails on its own) is the smallest in
+                # its matrix: -2.0e-4, between diagonal entries of 5.0 and 18.5,
+                # and 4.9e-7 from its stored value.
+                rtol=1e-3,
+                atol=1e-4,
             ),
         )
         _check(
@@ -162,7 +170,12 @@ def assert_real_run_output_as_expected(test_file_path, relative_path_to_output_d
                 # This is confusing, but we flipped terminology on bread vs
                 # bread inverse at some point.
                 expected_debug_pieces_dict["joint_bread_inverse_matrix"],
-                atol=1e-5,
+                # The bread's largest entries are about 20, where float32 values
+                # are 1.9e-6 apart.  On those CPUs the worst of them is up to 5
+                # of those spacings (9.5e-6) from its stored value, and the CPUs
+                # differ from each other by as much; atol=1e-5 allowed 6.
+                # atol=1e-4 is about ten times the largest difference.
+                atol=1e-4,
             ),
         )
 

@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from lifejacket import input_checks
+from lifejacket import helper_functions, input_checks
 
 # ---------------------------------------------------------------------------
 # builtins.input harnesses. Every non-suppressed call in this file goes through one of these:
@@ -414,31 +414,84 @@ def test_summary_reports_fallback_rows_not_fallback_decision_times_interactive(
     assert "* 3 data points before the first update" in bullets
 
 
-def test_summary_counts_the_non_zero_initial_policy_as_an_update_interactive(
+@pytest.mark.parametrize("initial_policy_num", [0, 1, 7])
+def test_summary_does_not_count_the_initial_policy_as_an_update_interactive(
+    monkeypatch, initial_policy_num
+):
+    # The initial policy is the smallest non-fallback policy number, whatever that number is: 0
+    # is recommended but not required, and the real fixtures use 1. 24 decision times with a new
+    # policy every 2 are 12 distinct policies, so 11 updates. Until 2026-12-29 the summary
+    # counted the policy numbers > 0, which reported "12 policy updates" for every numbering
+    # here but the 0-based one.
+    prompts = _capture_input_interactive(monkeypatch, answers=("y",))
+
+    _verify_summary_interactive(
+        _build_summary_study_interactive(initial_policy_num=initial_policy_num),
+        suppress=False,
+    )
+
+    bullets = _summary_bullets_interactive(prompts[0])
+    assert "* 11 policy updates" in bullets
+    # The first policy's rows are what "before the first update" counts, under any numbering.
+    assert "* 6 data points before the first update" in bullets
+
+
+def test_summary_reports_one_update_fewer_than_decision_times_when_updating_every_time_interactive(
     monkeypatch,
 ):
-    # num_non_initial_or_fallback_policies filters on policy_num > 0, which only excludes the
-    # initial policy when the initial policy is numbered 0. Real fixtures number it 1, so all
-    # 12 distinct policies -- initial included -- are reported as "12 policy updates" when only
-    # 11 updates happened. The 0-based study below is the case the filter was written for.
-    prompts = _capture_input_interactive(monkeypatch, answers=("y", "y"))
-
-    _verify_summary_interactive(
-        _build_summary_study_interactive(initial_policy_num=1), suppress=False
+    # The deployment the miscount was found on: 50 decision times, an update after every one of
+    # them, and the initial policy numbered 1. The policy numbers are 1..50, and policies 2..50
+    # -- the keys of alg_update_func_args -- are the 49 updates. It was summarized as "50
+    # policy updates".
+    prompts = _capture_input_interactive(monkeypatch, answers=("y",))
+    analysis_df = _build_summary_study_interactive(
+        num_decision_times=50, decision_times_per_policy=1, initial_policy_num=1
     )
-    assert "* 12 policy updates" in _summary_bullets_interactive(prompts[0])
 
-    _verify_summary_interactive(
-        _build_summary_study_interactive(initial_policy_num=0), suppress=False
+    _verify_summary_interactive(analysis_df, suppress=False)
+
+    bullets = _summary_bullets_interactive(prompts[0])
+    assert "* 49 policy updates" in bullets
+    assert (
+        "* 50 decision times, for an average of 50.0 decisions per subject" in bullets
     )
-    assert "* 11 policy updates" in _summary_bullets_interactive(prompts[1])
-    # Either way the first policy's rows are what "before the first update" counts, so that
-    # line is unaffected by the numbering convention.
-    for prompt in prompts:
-        assert (
-            "* 6 data points before the first update"
-            in _summary_bullets_interactive(prompt)
+    assert "* 3 data points before the first update" in bullets
+    # The count is the number of betas the analysis itself treats as produced by an update.
+    beta_index_by_policy_num, initial_policy_num = (
+        helper_functions.construct_beta_index_by_policy_num_map(
+            analysis_df, "policy_num", "in_study"
         )
+    )
+    assert initial_policy_num == 1
+    assert sorted(beta_index_by_policy_num) == list(range(2, 51))
+
+
+def test_summary_update_count_ignores_fallback_and_out_of_study_rows_interactive(
+    monkeypatch,
+):
+    # Policies 1..12 over 24 decision times. Nobody is in the study at decision times 0 and 1,
+    # so policy 1 has no active row and policy 2 is the initial policy; decision times 22 and
+    # 23 are fallback, so policy 12 is never used. That leaves policies 3..11: 9 updates. The
+    # fallback policy (-1) is not one of them, and neither is the initial policy.
+    prompts = _capture_input_interactive(monkeypatch, answers=("y",))
+    analysis_df = _build_summary_study_interactive(
+        fallback_decision_times=(22, 23),
+        out_of_study_cells=[(t, s) for t in (0, 1) for s in range(3)],
+    )
+
+    _verify_summary_interactive(analysis_df, suppress=False)
+
+    bullets = _summary_bullets_interactive(prompts[0])
+    assert "* 9 policy updates" in bullets
+    # Policy 2 spans decision times 2 and 3, i.e. 2 x 3 = 6 rows.
+    assert "* 6 data points before the first update" in bullets
+    beta_index_by_policy_num, initial_policy_num = (
+        helper_functions.construct_beta_index_by_policy_num_map(
+            analysis_df, "policy_num", "in_study"
+        )
+    )
+    assert initial_policy_num == 2
+    assert len(beta_index_by_policy_num) == 9
 
 
 def test_summary_survives_a_single_decision_time_interactive(monkeypatch):
@@ -531,7 +584,8 @@ def test_summary_handles_integer_dtype_policy_numbers_interactive(monkeypatch):
     _verify_summary_interactive(analysis_df, suppress=False)
 
     bullets = _summary_bullets_interactive(prompts[0])
-    assert "* 2 policy updates" in bullets
+    # Policies 1 and 2: one initial policy and one update.
+    assert "* 1 policy updates" in bullets
     assert "* 6 data points before the first update" in bullets
 
 

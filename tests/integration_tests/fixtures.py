@@ -1,9 +1,36 @@
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 from tests.utils import get_abs_path
+
+
+def _pipeline_env():
+    # run_local_synthetic.sh calls bare `python` and `lifejacket`, which the shell resolves
+    # through PATH. Put the bin directory of the interpreter running pytest first, so the
+    # script runs in the same environment as the tests. An inherited PATH only leads there
+    # when the venv is activated or pytest is launched through `uv run` (as CI does). Under
+    # `.venv/bin/python -m pytest` or an IDE test runner, the script instead ran whichever
+    # lifejacket came first on PATH -- possibly an install of another checkout -- and the
+    # tests passed without ever running this checkout's CLI.
+    bin_dir = os.path.dirname(sys.executable)
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join(filter(None, [bin_dir, env.get("PATH")]))
+    # Prepending does nothing for a command this environment lacks (e.g. lifejacket importable
+    # here only through pytest's `pythonpath` setting, never installed): the lookup would fall
+    # through to the rest of PATH, silently again. Fail instead.
+    for command in ("python", "lifejacket"):
+        resolved = shutil.which(command, path=env["PATH"])
+        if resolved is None or os.path.dirname(resolved) != bin_dir:
+            raise RuntimeError(
+                f"run_local_synthetic.sh would run `{command}` from {resolved!r}, not from "
+                f"{bin_dir!r}, the environment running pytest, so it would not exercise the "
+                "code under test. Install this checkout into that environment (e.g. "
+                "`uv sync --extra dev`)."
+            )
+    return env
 
 
 @pytest.fixture
@@ -57,6 +84,7 @@ def run_local_pipeline():
         completed = subprocess.run(
             [script_path, *args],
             cwd=run_location,
+            env=_pipeline_env(),
             capture_output=True,
             text=True,
             check=False,

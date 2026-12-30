@@ -395,7 +395,7 @@ two can each stay above the failing level while their combination does not -- re
 off centre with tails a little heavy read `92.9%` and `93.2%` while the interval covers `91.5%`
 -- so the tail-total reading (`wald_total_by_target`) reads the reported interval's coverage of
 the re-solves at the linearized spread, both counted together; where the shape gate does not
-account for its firing, it is a location finding. Each
+account for its firing on the same target, it is a location finding. Each
 warns below `94.0%` and fails below `92.1%` -- the coverages the two mean-shift floors stand for
 -- judged at an upper confidence bound from resampling the ensemble, because a reading rests on
 the few draws past the 2.5%/97.5% points: without the bound they fell below the warn level on
@@ -407,8 +407,8 @@ a bias of the estimate in units of its own SE, so a nominal-95% interval centred
 `0.940` at `0.30 SE` and `0.921` at `0.50 SE`. Between the two floors the check reads `warning`
 and the run can still be `certified` -- the variance was verified, the interval is merely off
 centre, and the CAVEAT line says by how much. Above the failing floor it reads `failed`, but a
-LOCATION-only failure (the mean shift, the tail-location reading, or a tail-total reading the
-shape does not account for) gives `not_certified`, not
+LOCATION-only failure (the mean shift, the tail-location reading, or a tail-total reading that
+target's shape does not account for) gives `not_certified`, not
 `invalid`: see the verdict section of
 `docs/diagnostics.md`. The CAVEAT/NEXT STEP line appears only when it agrees with the verdict
 above it and the check it quotes actually confirmed the variance (`variance_confirmed`): a

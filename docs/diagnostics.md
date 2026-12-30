@@ -374,10 +374,12 @@ remains fully visible via `root_failure_fraction` and the status logic below):
     standard deviation, displaced `0.49` SE) read `92.9%` for location and `93.2%` for shape,
     each above the failing level, while the interval covers `91.5%` of them; this reading says
     `91.5%`. It equals the tail-location reading under any affine map and the tail-shape reading
-    under any odd map, so it adds a finding only for a combination. It has no driver of its own:
-    where the tail-shape gate fires at the same tier, the shape accounts for it (a width finding);
-    otherwise it is a location finding (driver `wald_coverage`), since the shape alone is not
-    short at that tier and re-centring the interval addresses the rest.
+    under any odd map, so it adds a finding only for a combination. It has no driver of its own,
+    and is attributed target by target: where the tail-shape gate fires at the same tier on the
+    same target, that target's shape accounts for it (a width finding); otherwise it is a location
+    finding (driver `wald_coverage`), since that target's shape alone is not short at that tier
+    and re-centring the interval addresses the rest. A shape finding on one target does not
+    absorb another target's total shortfall.
 
   Each reading is decided by the handful of draws past the 2.5% and 97.5% points -- five on each
   side of the bootstrap's default 200 -- and where a re-solve depends on more of the perturbation
@@ -389,7 +391,9 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   bound is below it: the coverage is short with confidence, not just in this ensemble's tail
   draws. It fires on the lowest bound among the targets, but can pass only when every target
   with a reading has a bound: one whose bound could not be formed (too few usable resamples) is
-  unjudged, so the gate is unevaluable, though it still fails or warns on another target. In the
+  unjudged, so the gate is unevaluable, though it still fails or warns on another target -- its
+  summary row then shows that measured `[fail]` or `[warn]`, naming the unjudged target, not
+  `[not evaluated]`, which is kept for a gate that neither concluded nor found a shortfall. In the
   two-cohort example at n = 250 to 5,000 the three readings themselves fell below the warn level
   on 8-20% of runs, at every n and with no effect on those runs' coverage; the bounds did on at
   most 2%, and moved no verdict.
@@ -406,7 +410,9 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   target with the lowest bound (`wald_coverage_worst_target`, `wald_width_worst_target`,
   `wald_total_worst_target`), its reading and its bound (`..._worst`, `..._worst_upper`), and
   whether the gate was evaluable, warned and failed (`wald_coverage_gate_evaluable`/`_warned`/
-  `_failed`, and likewise for `wald_width` and `wald_total`).
+  `_failed`, and likewise for `wald_width` and `wald_total`). A tail-total finding counted as
+  location quotes the target it was attributed to -- the lowest bound among the targets whose own
+  shape does not account for it -- which need not be `wald_total_worst_target`.
 - `root_failure_fraction`/`branch_change_fraction`/`domain_failure_fraction` and their
   Clopper-Pearson upper bounds (`root_failure_upper_bound`, etc., at `config.confidence_level`,
   default `0.95`), plus `num_converged_trials`.
@@ -543,14 +549,15 @@ to have passed (a below-band ratio elsewhere is still reported as a warning in t
 blow-up direction ADS-142 found to be the common failure mode) **or** a location gate reaches
 its warn tier -- `mean_shift_se` above its warn threshold or `wald_coverage_worst_upper` below
 `wald_coverage_warn_level` (the estimate is off centre by about a coverage point, while its SE
-comparison passed), or `wald_total_worst_upper` below it where the tail shape does not account
-for it -- **or** `wald_width_worst_upper` falls below that level (the interval a point or two too
+comparison passed), or a target's tail-total bound below it where that target's tail shape does
+not account for it -- **or** `wald_width_worst_upper` falls below that level (the interval a point or two too
 narrow for the re-solves' tails). `passed` otherwise.
 
 Which gate produced the status is recorded in `failure_drivers` / `warning_drivers`, so
 `_derive_verdict` can separate a **location** finding from a **variance** one without re-deriving
 the ladder: a `warning` whose only drivers are the location gates (`mean_shift`, and
-`wald_coverage`, which also carries a tail-total finding the tail shape does not account for) is
+`wald_coverage`, which also carries a tail-total finding the same target's tail shape does not
+account for) is
 NOT the calibrated conservative signal, and a `failed` whose only drivers are location gates is
 `not_certified` rather than `invalid` -- "DO NOT REPORT the adjusted sandwich variance" would be a
 claim about the one quantity the SE band did not find wrong. The tail-shape gate's driver,
@@ -972,7 +979,7 @@ operating characteristics the ADS-142 experiments measured for it (see the
   certifying. Do not report as validated. **Also** a LOCATION-only failure: a re-solve check
   whose only failing gates were its location gates -- `mean_shift_se` past its failing floor,
   the tail-location or tail-total bound below its failing level (the tail-total one where the
-  tail shape does not account for it), or several -- while its SE comparison found nothing
+  same target's tail shape does not account for it), or several -- while its SE comparison found nothing
   wrong with the variance. The Wald interval is not supported (so not a pass), but the variance was
   not impeached (so not `invalid`). When the off-centre estimate is the run's only obstacle --
   the check confirmed the variance (`variance_confirmed`) and, with the location finding set

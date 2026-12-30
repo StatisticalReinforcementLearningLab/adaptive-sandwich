@@ -1021,10 +1021,11 @@ draws' standard deviation, and the coverage +/-1.96 keeps over them on the same 
 matching. A change of spread stays with the SE-ratio band; a displacement and the tails' shape
 both count. It equals the tail-location reading under any affine map and the tail-shape reading
 under any odd map, so it adds a finding only for a combination, and it is judged at the same
-resampled bound and levels. It has no driver of its own: where the tail-shape gate fires at the
-same tier, the shape accounts for the shortfall (a width finding); otherwise the shape alone is
-not short at that tier with confidence, so what takes the total below the level is where the
-interval sits, and it is a location finding (`wald_coverage`: NOT CERTIFIED at the failing tier,
+resampled bound and levels. It has no driver of its own, and is attributed target by target:
+where the tail-shape gate fires at the same tier on the same target, that target's shape accounts
+for the shortfall (a width finding); otherwise its shape alone is not short at that tier with
+confidence, so what takes its total below the level is where its interval sits, and it is a
+location finding (`wald_coverage`: NOT CERTIFIED at the failing tier,
 a CAVEAT line at the warning tier). The table's last three rows are Copilot's case: at 200 draws
 the total gate flags every ensemble without noise (96% at the failing tier) and 91% with
 `tau = 0.2`, where the other two gates fail none. Elsewhere in the table it tracks the gate for the
@@ -1043,6 +1044,16 @@ which asks what the verdict would be with the location failures set aside, read 
 as PASSED whenever its SE comparison had confirmed the variance, even with a tail gate that could
 not be evaluated (as with `tail_coverage_resamples=1`), which the ladder holds at INDETERMINATE.
 The set-aside check is now PASSED only when every one of its gates was evaluable.
+
+A review of those fixes found two slips in them, also closed. The tail-total attribution was
+first made on the gates' aggregate flags, so a tail-shape warning on one target absorbed a
+tail-total warning on another whose own shape passed, dropping that target's displacement from
+the drivers and findings; it is now made target by target, and a finding quotes the target it was
+attributed to. And a gate that failed on one target while another lacked a bound -- a failure the
+status already counted -- showed `[not evaluated]` in the summary; it now shows the measured
+`[fail]` or `[warn]` and names the target it could not judge. Neither changed a verdict: the
+first arises only when a tail-shape gate fires, whose width finding already sets it, and the
+second is display only.
 
 Validation, re-read offline from saved bootstrap draws on the same two designs -- the
 two-cohort design now also at n=250 and n=500, and the mixed-effects design over all 140 seeds.
@@ -1074,7 +1085,8 @@ so whether either gate singles out real undercoverage is untested; what the vali
 that with their bounds they stay quiet where nothing is wrong, and the synthetic table that they
 still fire on large distortions. The bound's confidence level and resample count are defaults,
 not calibrated choices, and its power at few draws is low by construction. The tail-total
-reading's routing -- a location finding unless the tail-shape gate fires at the same tier --
+reading's routing -- a location finding unless the tail-shape gate fires at the same tier on
+the same target --
 attributes a combined shortfall to where the interval sits; near a level, where the shape's bound
 sits just above it and the total's just below, a shortfall that is mostly shape can be reported
 as a location one, which changes the advice (re-centre) but not whether the run is reported.

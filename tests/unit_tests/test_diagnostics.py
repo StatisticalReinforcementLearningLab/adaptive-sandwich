@@ -4672,43 +4672,63 @@ def test_the_total_gate_fails_where_neither_reading_alone_does():
     assert [row.ok for row in rows] == [False, False]
 
 
+def _one_target_gate(shape, total):
+    quiet = {"theta_0": 0.95}
+    return _gate(
+        quiet,
+        quiet,
+        {"theta_0": shape},
+        {"theta_0": shape},
+        {"theta_0": total},
+        {"theta_0": total},
+    )
+
+
 @pytest.mark.parametrize(
-    ("flags", "expected"),
+    ("shape", "total", "expected"),
     [
         pytest.param(
-            {"wald_total_failed": True, "wald_total_warned": True},
+            0.95,
+            0.91,
             {"location_failed": True, "location_warned": True, "width_failed": False},
             id="total alone fails: location",
         ),
         pytest.param(
-            {
-                "wald_total_failed": True,
-                "wald_total_warned": True,
-                "wald_width_warned": True,
-            },
+            0.93,
+            0.91,
             {"location_failed": True, "width_warned": True, "width_failed": False},
             id="total fails, shape only warns: location failure",
         ),
         pytest.param(
-            {
-                "wald_total_failed": True,
-                "wald_total_warned": True,
-                "wald_width_failed": True,
-                "wald_width_warned": True,
-            },
+            0.91,
+            0.91,
             {"location_failed": False, "location_warned": False, "width_failed": True},
             id="total and shape fail: width only",
         ),
         pytest.param(
-            {"wald_total_warned": True},
+            0.95,
+            0.93,
             {"location_warned": True, "location_failed": False},
             id="total alone warns: location warning",
         ),
         pytest.param(
-            {"wald_total_warned": True, "wald_width_warned": True},
+            0.93,
+            0.93,
             {"location_warned": False, "width_warned": True},
             id="total and shape warn: width only",
         ),
+    ],
+)
+def test_the_total_gate_is_a_location_finding_unless_the_shape_accounts_for_it(
+    shape, total, expected
+):
+    findings = d._tail_gate_findings(_one_target_gate(shape, total))
+    assert {key: findings[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("metrics", "expected"),
+    [
         pytest.param(
             {},
             {
@@ -4727,10 +4747,8 @@ def test_the_total_gate_fails_where_neither_reading_alone_does():
         ),
     ],
 )
-def test_the_total_gate_is_a_location_finding_unless_the_shape_accounts_for_it(
-    flags, expected
-):
-    findings = d._tail_gate_findings(flags)
+def test_the_tail_findings_read_a_report_missing_their_keys(metrics, expected):
+    findings = d._tail_gate_findings(metrics)
     assert {key: findings[key] for key in expected} == expected
 
 
@@ -4843,3 +4861,152 @@ def test_setting_a_location_failure_aside_keeps_an_unevaluable_tail_gate_indeter
         == DiagnosticVerdicts.CERTIFIED
     )
     assert _next_step_text(evaluable).startswith("NEXT STEP")
+
+
+# ---------------------------------------------------------------------------
+# 29. REGRESSION (PR #79, Copilot re-review of c59b9bb), two slips in section 28's fixes:
+#     (1) The tail-total attribution read the gates' aggregate flags, so a tail-shape warning on
+#         one target absorbed a tail-total warning on another whose own shape passed, dropping
+#         that target's displacement from the drivers and findings. It is now made target by
+#         target, against the same target's shape bound, and a finding quotes the target it was
+#         attributed to.
+#     (2) A gate that failed on one target while another lacked a bound showed [not evaluated]
+#         in the summary, though the status counted the failure.
+# ---------------------------------------------------------------------------
+
+
+def _two_target_gate(shape, total):
+    quiet = {"theta_0": 0.95, "theta_1": 0.95}
+    labels = ("theta_0", "theta_1")
+    return _gate(
+        quiet,
+        quiet,
+        dict(zip(labels, shape, strict=True)),
+        dict(zip(labels, shape, strict=True)),
+        dict(zip(labels, total, strict=True)),
+        dict(zip(labels, total, strict=True)),
+    )
+
+
+def test_a_shape_warning_on_one_target_does_not_absorb_another_targets_total_warning():
+    # Copilot's example: theta_0's shape warns; theta_1's shape passes, so its total shortfall
+    # is where its interval sits.
+    gate = _two_target_gate(shape=(0.935, 0.947), total=(0.935, 0.932))
+    findings = d._tail_gate_findings(gate)
+    assert findings["width_warned"] and not findings["width_failed"]
+    assert findings["location_warned"] and not findings["location_failed"]
+    assert findings["total_as_location_target_warned"] == "theta_1"
+    messages = d._wald_coverage_messages(gate, "warning")
+    assert any(m.startswith("Tail-shape coverage 93.5% on theta_0") for m in messages)
+    assert any(m.startswith("Total tail coverage 93.2% on theta_1") for m in messages)
+    assert d._fired_location_gates(gate) == {"wald_total": (False, 0.932)}
+
+
+def test_a_shape_failure_on_one_target_does_not_absorb_another_targets_total_failure():
+    gate = _two_target_gate(shape=(0.91, 0.95), total=(0.91, 0.915))
+    findings = d._tail_gate_findings(gate)
+    assert findings["width_failed"] and findings["location_failed"]
+    assert findings["total_as_location_target_failed"] == "theta_1"
+    messages = d._wald_coverage_messages(gate, "failure")
+    assert any(m.startswith("Total tail coverage 91.5% on theta_1") for m in messages)
+
+
+def test_a_total_shortfall_the_same_targets_shape_accounts_for_stays_a_width_finding():
+    gate = _two_target_gate(shape=(0.935, 0.95), total=(0.935, 0.95))
+    findings = d._tail_gate_findings(gate)
+    assert findings["width_warned"]
+    assert not findings["location_warned"]
+    assert findings["total_as_location_target_warned"] == ""
+    assert not any(
+        m.startswith("Total tail coverage")
+        for m in d._wald_coverage_messages(gate, "warning")
+    )
+
+
+def test_a_total_location_finding_quotes_its_own_target_not_the_gates_worst():
+    # The gate's worst total is theta_0's, which its own shape accounts for (a width failure);
+    # the location finding is theta_1's warning, and that is the target and figure quoted.
+    gate = _two_target_gate(shape=(0.91, 0.95), total=(0.91, 0.93))
+    assert gate["wald_total_worst_target"] == "theta_0"
+    findings = d._tail_gate_findings(gate)
+    assert findings["location_warned"] and not findings["location_failed"]
+    assert findings["total_as_location_target_warned"] == "theta_1"
+    assert d._total_as_location_quote(gate, failed=False) == ("theta_1", 0.93, 0.93)
+    assert d._fired_location_gates(gate) == {"wald_total": (False, 0.93)}
+    assert any(
+        m.startswith("Total tail coverage 93.0% on theta_1")
+        for m in d._wald_coverage_messages(gate, "warning")
+    )
+
+
+def _location_rows(gate):
+    return [
+        row
+        for row in d._wald_coverage_criteria(gate)
+        if "sits off centre enough to cost" in row.description
+    ]
+
+
+def test_a_failure_measured_on_one_target_shows_as_failed_when_another_has_no_bound():
+    gate = _gate(
+        {"theta_0": 0.90, "theta_1": 0.93},
+        {"theta_0": 0.91, "theta_1": math.nan},
+        {"theta_0": 0.95, "theta_1": 0.95},
+        {"theta_0": 0.96, "theta_1": 0.96},
+    )
+    assert gate["wald_coverage_failed"] and not gate["wald_coverage_gate_evaluable"]
+    rows = _location_rows(gate)
+    assert [(row.severity, row.ok) for row in rows] == [
+        ("fail", False),
+        ("warn", False),
+    ]
+    assert all(
+        row.value == "worst 90.0% (theta_0); bound 91.0%; no bound for theta_1"
+        for row in rows
+    )
+
+
+def test_a_gate_with_no_shortfall_and_a_missing_bound_is_not_evaluated():
+    gate = _gate(
+        {"theta_0": 0.95, "theta_1": 0.93},
+        {"theta_0": 0.96, "theta_1": math.nan},
+        {"theta_0": 0.95, "theta_1": 0.95},
+        {"theta_0": 0.96, "theta_1": 0.96},
+    )
+    rows = _location_rows(gate)
+    assert [row.ok for row in rows] == [None, None]
+    assert all(row.value.endswith("; no bound for theta_1") for row in rows)
+    no_bounds = _gate(
+        {"theta_0": 0.95},
+        {"theta_0": math.nan},
+        {"theta_0": 0.95},
+        {"theta_0": math.nan},
+    )
+    rows = _location_rows(no_bounds)
+    assert [row.ok for row in rows] == [None, None]
+    assert all(row.value == "not evaluable on this ensemble" for row in rows)
+
+
+def test_an_unevaluable_tail_gate_names_the_target_it_could_not_bound(monkeypatch):
+    def readings(linear_rows, resolved_rows, pattern, se, labels, config, seed):
+        quiet = dict.fromkeys(labels, 0.95)
+        return {
+            "location": quiet,
+            "location_upper": quiet,
+            "shape": quiet,
+            "shape_upper": quiet,
+            "total": quiet,
+            "total_upper": dict.fromkeys(labels, math.nan),
+        }
+
+    monkeypatch.setattr(d, "_tail_coverage_readings", readings)
+    stacks, B, V_hat = _scalar_bootstrap_inputs()
+    result = _run_scalar_bootstrap(
+        _affine_map(B), stacks, B, V_hat, d.DiagnosticConfig(num_bootstrap_draws=100)
+    )
+    assert result.status == CheckStatuses.INDETERMINATE
+    assert any(
+        "could not be evaluated for target(s) theta_0 (too few usable resamples" in w
+        for w in result.warnings
+    )
+    assert not any("for any target" in w for w in result.warnings)

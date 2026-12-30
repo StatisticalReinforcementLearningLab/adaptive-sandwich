@@ -1032,10 +1032,9 @@ def _fired_location_gates(metrics: dict[str, Any]) -> dict[str, tuple[bool, floa
         )
     findings = _tail_gate_findings(metrics)
     if findings["total_as_location_warned"]:
-        fired["wald_total"] = (
-            findings["total_as_location_failed"],
-            metrics.get("wald_total_worst", math.nan),
-        )
+        failed = findings["total_as_location_failed"]
+        _, coverage, _ = _total_as_location_quote(metrics, failed)
+        fired["wald_total"] = (failed, coverage)
     return fired
 
 
@@ -1149,7 +1148,11 @@ def _location_next_step_lines(report: DiagnosticReport) -> list[str]:
             average = (
                 f"an average shift of {shift:.3g} SE (threshold {threshold:.3g}) and "
             )
-        target = metrics.get(f"{tail_gate}_worst_target") or "the worst-affected target"
+        if tail_gate == "wald_total":
+            target, _, _ = _total_as_location_quote(metrics, tail_failed)
+        else:
+            target = metrics.get("wald_coverage_worst_target")
+        target = target or "the worst-affected target"
         what = (
             "the re-solved estimates' tails sitting off centre"
             if tail_gate == "wald_coverage"
@@ -3519,43 +3522,111 @@ def _evaluate_wald_coverage_gate(
     return metrics
 
 
-def _tail_gate_findings(gate: dict[str, Any]) -> dict[str, bool]:
+def _tail_gate_findings(gate: dict[str, Any]) -> dict[str, Any]:
     """
     What the three tail gates (_evaluate_wald_coverage_gate) found, as the findings the re-solve
     checks route: location_warned / location_failed (driver wald_coverage), width_warned /
     width_failed (driver wald_width), total_as_location_warned / total_as_location_failed (the
-    part of the location finding that comes from the tail-total gate), and evaluable (all three
-    gates). Read from the gate's keys, or from a check's metrics, which carry them; a key a
-    report predates reads as that gate quiet and evaluable.
+    part of the location finding that comes from the tail-total gate) with
+    total_as_location_target_warned / total_as_location_target_failed (the target each quotes,
+    or ""), and evaluable (all three gates). Read from the gate's keys, or from a check's
+    metrics, which carry them; a key a report predates reads as that gate quiet and evaluable.
 
     The tail-total gate adds no driver of its own. Where the tail-shape gate fires at the same
-    tier, the shape already accounts for the shortfall -- a width finding. Otherwise the shape
-    alone is not below that tier's level with confidence, so what takes the total below it is
-    where the interval sits: a location finding, NOT CERTIFIED at the failing tier, whose remedy
-    -- re-centring the interval -- addresses exactly that part.
+    tier ON THE SAME TARGET, the shape already accounts for that target's shortfall -- a width
+    finding. Otherwise that target's shape alone is not below the tier's level with confidence,
+    so what takes its total below the level is where its interval sits: a location finding, NOT
+    CERTIFIED at the failing tier, whose remedy -- re-centring the interval -- addresses exactly
+    that part. The attribution is made target by target and only then aggregated: a shape
+    finding on one target says nothing about where another target's interval sits, so it must
+    not absorb that target's total shortfall. Each tier quotes, among the targets whose total
+    counts as location there, the one with the lowest bound.
     """
 
     def fired(key: str) -> bool:
         return bool(gate.get(key, False))
 
-    width_failed = fired("wald_width_failed")
-    width_warned = fired("wald_width_warned")
-    total_failed = fired("wald_total_failed") and not width_failed
-    # "warned" includes "failed", as for every gate: a total failure the shape does not account
-    # for is a location finding at both tiers, whatever the shape did at the warning tier.
-    total_warned = total_failed or (fired("wald_total_warned") and not width_warned)
+    def as_float(value: Any) -> float:
+        return math.nan if value is None else float(value)
+
+    warn_level = as_float(gate.get("wald_coverage_warn_level"))
+    fail_level = as_float(gate.get("wald_coverage_fail_level"))
+    totals = gate.get("wald_total_by_target") or {}
+    total_uppers = gate.get("wald_total_upper_by_target") or {}
+    shape_uppers = gate.get("wald_width_upper_by_target") or {}
+    # A comparison with NaN is False, so a missing bound never fires a gate -- the convention of
+    # _evaluate_wald_coverage_gate -- and a target whose shape bound is missing has nothing that
+    # accounts for its total shortfall.
+    as_location: dict[str, dict[str, float]] = {"failed": {}, "warned": {}}
+    for label, reading in totals.items():
+        bound = as_float(total_uppers.get(label))
+        if math.isnan(as_float(reading)) or math.isnan(bound):
+            continue
+        shape_bound = as_float(shape_uppers.get(label))
+        failed = bound < fail_level and not shape_bound < fail_level
+        # "warned" includes "failed", as for every gate: a total failure this target's shape
+        # does not account for is a location finding at both tiers, whatever its shape did at
+        # the warning tier.
+        if failed:
+            as_location["failed"][label] = bound
+        if failed or (bound < warn_level and not shape_bound < warn_level):
+            as_location["warned"][label] = bound
+
+    def quoted(tier: str) -> str:
+        bounds = as_location[tier]
+        return min(bounds, key=bounds.__getitem__) if bounds else ""
+
+    total_failed = bool(as_location["failed"])
+    total_warned = bool(as_location["warned"])
     return {
         "location_failed": fired("wald_coverage_failed") or total_failed,
         "location_warned": fired("wald_coverage_warned") or total_warned,
-        "width_failed": width_failed,
-        "width_warned": width_warned,
+        "width_failed": fired("wald_width_failed"),
+        "width_warned": fired("wald_width_warned"),
         "total_as_location_failed": total_failed,
         "total_as_location_warned": total_warned,
+        "total_as_location_target_failed": quoted("failed"),
+        "total_as_location_target_warned": quoted("warned"),
         "evaluable": all(
             gate.get(f"{prefix}_gate_evaluable", True) is not False
             for prefix in ("wald_coverage", "wald_width", "wald_total")
         ),
     }
+
+
+def _total_as_location_quote(
+    gate: dict[str, Any], failed: bool
+) -> tuple[str, float, float]:
+    """
+    The target, reading and bound a tail-total location finding quotes at one tier (failed: the
+    failing tier, else the warning tier) -- the target _tail_gate_findings attributed it to, not
+    necessarily the gate's overall worst, which may be a target whose own shape accounts for it.
+    """
+    target = _tail_gate_findings(gate)[
+        "total_as_location_target_failed"
+        if failed
+        else "total_as_location_target_warned"
+    ]
+    readings = gate.get("wald_total_by_target") or {}
+    bounds = gate.get("wald_total_upper_by_target") or {}
+    return target, readings.get(target, math.nan), bounds.get(target, math.nan)
+
+
+def _tail_targets_without_bound(gate: dict[str, Any], prefix: str) -> list[str]:
+    """
+    The targets a tail gate (prefix wald_coverage, wald_width or wald_total) has a reading for
+    but no upper bound -- too few usable resamples -- which leave the gate unevaluable: it can
+    still fail or warn on the other targets, but cannot pass.
+    """
+    readings = gate.get(f"{prefix}_by_target") or {}
+    bounds = gate.get(f"{prefix}_upper_by_target") or {}
+    return [
+        label
+        for label, reading in readings.items()
+        if reading is not None
+        and not math.isnan(reading)
+        and (bounds.get(label) is None or math.isnan(bounds[label]))
+    ]
 
 
 def _wald_coverage_criteria(gate: dict[str, Any]) -> list[CriterionResult]:
@@ -3592,12 +3663,18 @@ def _wald_coverage_criteria(gate: dict[str, Any]) -> list[CriterionResult]:
         if f"{prefix}_gate_evaluable" not in gate:
             continue
         evaluable = gate[f"{prefix}_gate_evaluable"]
-        value = (
-            f"worst {gate[f'{prefix}_worst']:.1%} ({gate[f'{prefix}_worst_target']}); "
-            f"bound {gate[f'{prefix}_worst_upper']:.1%}"
-            if evaluable
-            else "not evaluable on this ensemble"
-        )
+        # A gate unevaluable on one target can still have measured another: what it measured is
+        # shown, and so is the target it could not judge.
+        if gate.get(f"{prefix}_worst_target"):
+            value = (
+                f"worst {gate[f'{prefix}_worst']:.1%} ({gate[f'{prefix}_worst_target']}); "
+                f"bound {gate[f'{prefix}_worst_upper']:.1%}"
+            )
+            unbounded = _tail_targets_without_bound(gate, prefix)
+            if unbounded:
+                value += f"; no bound for {', '.join(unbounded)}"
+        else:
+            value = "not evaluable on this ensemble"
         for level_key, tier, severity, cost in (
             (
                 "wald_coverage_fail_level",
@@ -3607,13 +3684,20 @@ def _wald_coverage_criteria(gate: dict[str, Any]) -> list[CriterionResult]:
             ),
             ("wald_coverage_warn_level", "warned", "warn", "about a point of coverage"),
         ):
+            # A measured exceedance is a [fail] or [warn] whether or not the gate could judge
+            # every target; "not evaluated" is only for a comparison that neither concluded
+            # nor found one. The check's status already counts such a failure as one.
+            if gate[f"{prefix}_{tier}"]:
+                ok = False
+            else:
+                ok = True if evaluable else None
             rows.append(
                 CriterionResult(
                     description=what.format(
                         level=gate[level_key], confidence=confidence, cost=cost
                     ),
                     value=value,
-                    ok=(not gate[f"{prefix}_{tier}"]) if evaluable else None,
+                    ok=ok,
                     severity=severity,
                 )
             )
@@ -3657,16 +3741,15 @@ def _wald_coverage_messages(gate: dict[str, Any], tier: str) -> list[str]:
             "of standard deviations alone can pass."
         )
     if _tail_gate_findings(gate)[f"total_as_location_{flag}"]:
-        worst = gate["wald_total_worst"]
+        target, worst, upper = _total_as_location_quote(gate, tier == "failure")
         messages.append(
-            f"Total tail coverage {worst:.1%} on {gate['wald_total_worst_target']} (at most "
-            f"{gate['wald_total_worst_upper']:.1%} at {confidence:.0%} confidence) is below its "
-            f"{tier} level {level:.1%}: rescaled to the linearized draws' standard deviation, "
-            f"the re-solved estimates fall inside the reported +/-1.96 SE only {worst:.1%} of "
-            "the time -- where they sit and the shape of their tails together, though the tail "
-            "shape alone stays above this level. It counts as a statement about where the "
-            "interval sits; the percentile refit bootstrap (percentile_bootstrap_draws) "
-            "re-centres it."
+            f"Total tail coverage {worst:.1%} on {target} (at most {upper:.1%} at "
+            f"{confidence:.0%} confidence) is below its {tier} level {level:.1%}: rescaled to "
+            "the linearized draws' standard deviation, the re-solved estimates fall inside the "
+            f"reported +/-1.96 SE only {worst:.1%} of the time -- where they sit and the shape "
+            "of their tails together, though on this target the tail shape alone is not below "
+            "this level. It counts as a statement about where the interval sits; the "
+            "percentile refit bootstrap (percentile_bootstrap_draws) re-centres it."
         )
     return messages
 
@@ -4700,9 +4783,22 @@ def check_multiplier_bootstrap(
                 "check is INDETERMINATE rather than passed."
             )
         if not wald_coverage_gate_evaluable:
+            unbounded = list(
+                dict.fromkeys(
+                    label
+                    for prefix in ("wald_coverage", "wald_width", "wald_total")
+                    for label in _tail_targets_without_bound(wald_coverage, prefix)
+                )
+            )
             warnings_list.append(
-                "The bootstrap tail-coverage gates could not be evaluated for any target, so "
-                "the check is INDETERMINATE rather than passed."
+                "The bootstrap tail-coverage gates could not be evaluated for "
+                + (
+                    f"target(s) {', '.join(unbounded)} (too few usable resamples to bound "
+                    "their readings)"
+                    if unbounded
+                    else "any target"
+                )
+                + ", so the check is INDETERMINATE rather than passed."
             )
         if any_below:
             warnings_list.append(narrower_than_band_message)

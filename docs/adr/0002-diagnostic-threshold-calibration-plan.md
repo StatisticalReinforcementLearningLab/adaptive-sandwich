@@ -879,8 +879,9 @@ true coverage is 94.6%, against 1% with the fitted slope. Two exact properties s
 calibration of its own:
 
 - It reads 95% whenever the re-solves reproduce the linearization, at any number of draws, and
-  under any symmetric distortion (wider, narrower, odd cubic, asinh). It therefore needs no null
-  band: its Monte Carlo noise scales with the distortion it measures.
+  under any symmetric distortion (wider, narrower, odd cubic, asinh). Where the re-solves are an
+  exact function of the linearized draws it therefore needs no null band; where they scatter
+  around them it does, which the bound described below supplies.
 - For a rigid displacement `d` it reads `Phi(1.96 - d) - Phi(-1.96 - d)`, the formula that set
   the mean-shift floors, so it inherits their levels: it warns below
   `wald_coverage_at_bias(mean_shift_warn_tolerance_se)` (94.0%) and fails below
@@ -901,7 +902,8 @@ contradicts. The mean-shift row now says its coverage figure assumes a rigid shi
 narrow-bump fixture, which the bootstrap certified with a mean-shift warning of about 0.4 SE
 and a caveat promising about 93%, now reads 91.5% in both checks and fails: NOT CERTIFIED.
 
-Validation, with the package as of this addendum plus a separate float32 re-solve tolerance fix
+Validation of the reading alone, before the bound described below, with the package as of this
+addendum plus a separate float32 re-solve tolerance fix
 (without which float32 non-convergence dominates the two-cohort verdicts), and "before"
 re-derived with the tail gate removed. The two-cohort design learns a policy parameter from a
 first cohort and fits a misspecified constant-effect model to a second, so its target depends on
@@ -924,15 +926,115 @@ covered 91.3% (42 of 46) against 94.5% (290 of 307) for quiet ones, and the 43 r
 the caveat covered 93.0%: in the direction the caveat claims, but within noise (binomial SE ~4
 points).
 
+**The tails' shape, and a confidence bound on both tail readings.** Copilot's review of the
+tail-location gate found the case that gate was built not to see. The reading sizes its interval
+to the re-solves' own 2.5%-97.5% range, so it is exactly 95% under any symmetric distortion --
+including one that keeps the re-solves' standard deviation at 1 SE while moving mass from the
+shoulders out past 1.96 SE. Copilot's example, `where(|x| < 1.62, x/3, x/3 + 2.6*sign(x))`
+rescaled to unit standard deviation, leaves the reported interval 89.5% coverage, while the mean
+shift (zero: the map is odd), the tail-location reading (95%) and the SE ratio (1.00) are all
+quiet. The exact check's quantile-width gate can see a spill like this; the bootstrap, which is
+the verdict layer, had no gate that could.
+
+Both re-solve checks now also record `wald_width_by_target`, a tail-SHAPE reading
+(`_implied_wald_shape_coverage`). On the same quantile matching, the re-solves are rescaled to
+the linearized draws' standard deviation and the interval is centred on the midpoint of their
+2.5%-97.5% range; the reading is the coverage +/-1.96 SE keeps there. It is exactly 95% under any
+affine map -- a shift, a change of spread, or both -- which leaves a change of spread to the
+SE-ratio band, whose simulated null band absorbs a standard deviation's sampling noise, and a
+shift to the location readings. On Copilot's example it reads 89.5%, and on a Laplace
+distribution at the same standard deviation 93.7%; plain quadratic curvature reads above 95%,
+since its range fits the interval while its standard deviation grows. It takes the location
+reading's two levels. A firing is a WIDTH finding, `wald_width`: a failure is INVALID, like an
+above-band SE ratio, and a warning leaves the verdict CERTIFIED with a CAVEAT line of its own.
+
+A first version read the reported interval's own coverage, spread included, and attributed a
+shortfall to location or width by whether centring the interval on the re-solves would restore
+it. Validation sank it. On the two-cohort design (889 runs at n = 250, 500, 1,000 and 5,000) it
+would have moved 67 verdicts, 43 of them to INVALID, and 64 of those 67 runs' intervals covered.
+Most were runs whose re-solves came out about 12% wider than the linearized draws, an SE ratio
+inside its null band: reading spread into a tail gate re-made the SE-ratio comparison without
+the band's noise allowance.
+
+The same validation found the noise problem in the location reading as shipped. Each reading is
+decided by the handful of draws past the 2.5% and 97.5% points -- five on each side of the
+bootstrap's default 200 -- and wherever a re-solve depends on more of the perturbation than its
+linearized value does, which draws land out there is partly chance. The property above that
+spares the reading a null band holds only where the re-solves are an exact function of the
+linearized draws. On the two-cohort design both readings fell below the warn level on 12-19% of
+runs at every n, including 5,000, and the reading-alone location gate moved 14 of the 889
+verdicts to NOT CERTIFIED, 13 of whose intervals covered.
+
+Both gates therefore judge a one-sided upper confidence bound on their reading, at
+`confidence_level` (95%), from re-reading it on `tail_coverage_resamples` (200) resamples of the
+ensemble's perturbations, a direction's two signs drawn together (`_tail_coverage_readings`). A
+gate fires at a level only when the bound is below it. Where a reading is exact on every sample
+-- the identity and a rigid shift for both readings, any affine map for the shape reading, any
+odd map for the location reading under antithetic pairing -- every resample reads the same value
+and the bound is the reading, so nothing is lost there. Synthetic ensembles, 200 per row, with
+antithetic pairs; `tau` is independent noise added to each re-solve, in SE units; each cell gives
+the share of ensembles at the warn tier only, then at the fail tier:
+
+| distortion (true coverage of the reported interval) | draws | `tau` | location gate: reading -> bound (% warn / % fail) | shape gate: reading -> bound (% warn / % fail) |
+| --- | --- | --- | --- | --- |
+| none (95%) | 200 | 0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
+| none | 200 | 0.2 | 5/0 -> 0/0 | 17/0 -> 1/0 |
+| none | 200 | 0.3 | 5/0 -> 0/0 | 23/1 -> 1/0 |
+| none | 30 | 0.2 | 1/0 -> 0/0 | 19/8 -> 0/0 |
+| spread x1.12 (92.0%) | 200 | 0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
+| rigid shift 0.5 SE (92.1%) | 200 | 0 | 98/2 -> 100/0 | 0/0 -> 0/0 |
+| rigid shift 0.7 SE (89.2%) | 200 | 0 | 0/100 -> 0/100 | 0/0 -> 0/0 |
+| rigid shift 0.7 SE | 200 | 0.2 | 10/90 -> 43/46 | 21/0 -> 0/0 |
+| Copilot's tail bends (92.9%) | 200 | 0 | 100/0 -> 100/0 | 0/0 -> 0/0 |
+| Copilot's tail bends | 200 | 0.2 | 62/16 -> 21/0 | 12/0 -> 0/0 |
+| Copilot's tail bends | 30 | 0 | 96/0 -> 52/0 | 0/0 -> 0/0 |
+| centred quadratic `x + 0.3(x^2 - 1)` (93.9%) | 200 | 0 | 91/0 -> 30/0 | 0/0 -> 0/0 |
+| Copilot's step at unit SD (89.5%) | 200 | 0 | 0/0 -> 0/0 | 0/100 -> 13/86 |
+| Copilot's step at unit SD | 200 | 0.2 | 4/0 -> 0/0 | 1/99 -> 8/90 |
+| Copilot's step at unit SD | 30 | 0 | 0/0 -> 0/0 | 12/60 -> 3/0 |
+| Copilot's step at unit SD | 30 | 0.2 | 4/0 -> 0/0 | 13/68 -> 10/6 |
+| Laplace at unit SD (93.7%) | 200 | 0 | 0/0 -> 0/0 | 64/2 -> 23/0 |
+| Laplace at unit SD | 30 | 0 | 0/0 -> 0/0 | 43/32 -> 26/0 |
+
+At the bootstrap's 200 draws the bounds keep the large distortions in this table: the step at
+unit standard deviation (flagged on 98-99% of ensembles), a rigid shift of 0.7 SE, the tail bends
+without noise. They give up borderline cases -- the Laplace shape and the centred quadratic sit
+within a point of the warn level -- and most of the tail bends once the re-solves scatter. At the
+exact check's 30 draws the shape gate barely fires even on the step, which 30 draws cannot tell
+from chance. Under noise alone the bounds reached the warn tier on at most 1% of ensembles and
+the fail tier on none, against up to 27% for the readings. Neither tail gate reads spread: a
+spread of 1.12 times the SE, which costs the interval three points, is the SE-ratio band's to
+judge, and at 200 draws that band reaches 1.14.
+
+Validation, re-read offline from saved bootstrap draws on the same two designs -- the
+two-cohort design now also at n=250 and n=500, and the mixed-effects design over all 140 seeds.
+The reading-alone rates are the same draws read without the bound; runs are those on which the
+bootstrap ran:
+
+| design | runs | readings below the warn level (location / shape) | bounds at warn / fail (location) | bounds at warn / fail (shape) | verdicts changed |
+| --- | --- | --- | --- | --- | --- |
+| two-cohort, learned policy, n=250 | 291 | 15.5% / 18.2% | 2 / 1 | 2 / 0 | 0 |
+| two-cohort, learned policy, n=500 | 298 | 18.5% / 16.4% | 1 / 0 | 1 / 0 | 0 |
+| two-cohort, learned policy, n=1,000 | 200 | 13.5% / 18.0% | 2 / 0 | 2 / 0 | 0 |
+| two-cohort, learned policy, n=5,000 | 100 | 15.0% / 12.0% | 0 / 0 | 0 / 0 | 0 |
+| mixed-effects (above), n=100, `multiplier_bootstrap="always"` | 140 | 12.1% / 12.9% | 0 / 0 | 0 / 0 | 0 |
+
+On the two-cohort design the adjusted interval covered 94.0-94.6% of the true value at every
+n, and on the mixed-effects design 95.0% of the pool mean, so neither has undercoverage for the
+gates to find, and they find none.
+
 **Caveats.** The floors' recalibration rests on one design at n=100 plus the stored ADS-142
 cells, whose values predate the complete-pairs fix, and the only cell with known undercoverage,
 U5@25, sits entirely above 0.50 SE: beyond the mixed-effects design itself, nothing tests the
 floors where they bite. That the bootstrap's centre displacement equals the estimator's true bias
-is confirmed here (0.08 measured vs 0.12 actual) but not in general. The tail gate rests on the
-same premise, that the re-solves' distribution is the estimator's, and
-its levels carry the floors' coverage scale (about one point to warn, three to fail), which is a
-choice of tolerance rather than a calibration against outcomes. Its failing tier fired on only 3
-validation runs, all of which covered, so whether it singles out real undercoverage is untested.
+is confirmed here (0.08 measured vs 0.12 actual) but not in general. The tail gates rest on
+the same premise, that the re-solves' distribution is the estimator's, and
+their levels carry the floors' coverage scale (about one point to warn, three to fail), which is a
+choice of tolerance rather than a calibration against outcomes. No validation design undercovers,
+so whether either gate singles out real undercoverage is untested; what the validation shows is
+that with their bounds they stay quiet where nothing is wrong, and the synthetic table that they
+still fire on large distortions. The bound's confidence level and resample count are defaults,
+not calibrated choices, and its power at few draws is low by construction.
 A location-only
 bootstrap *failure* on the mean shift alone is still not reachable with the bump-map fixture
 family -- a bounded even bump big enough to displace the mean by 0.5 SE inflates the SD ~30% on

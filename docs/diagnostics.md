@@ -266,8 +266,9 @@ reason alone, which was enough to make the verdict NOT CERTIFIED or INVALID in 8
 deployments, against 7 of the same 100 in float64.
 
 `measure_resolve_noise_floor` now measures the floor once per suite run, as the larger of the
-rounding bound `sum_j (ulp(eta_hat_j) / 2) * ||B_hat[:, j]||` and the largest of eight probe
-residuals `||g_tilde(eta_hat + e) - g0 - B_hat e||`, with `e` at `1e-4` standard errors and formed
+rounding bound `sum_j (ulp(eta_hat_j) / 2) * ||B_hat[:, j]||`, with the ulp taken in the
+precision `g_tilde` receives (float64 under `JAX_ENABLE_X64=1`, even for a float32 `eta_hat`,
+which the solvers' float64 step promotes), and the largest of eight probe residuals `||g_tilde(eta_hat + e) - g0 - B_hat e||`, with `e` at `1e-4` standard errors and formed
 with the solver's own arithmetic. Both re-solve checks then accept a continuation step once its
 residual is below `max(nonlinear_solver_tolerance * ||s_j||, nonlinear_solver_noise_floor_factor *
 floor)`. The factor defaults to `2.0`, which leaves room for the arithmetic noise on top of the

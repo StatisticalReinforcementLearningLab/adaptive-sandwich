@@ -167,6 +167,41 @@ def test_float64_floor_is_negligible_and_changes_no_solve():
     _assert_same_solve(relative_only, with_floor)
 
 
+def test_float32_estimate_under_x64_gets_the_float64_floor():
+    """
+    With JAX_ENABLE_X64=1 a float32 eta_hat reaches g_tilde as float64 -- both solvers add a
+    float64 step to it -- so its floor is float64's, not eta_hat's own float32 spacing. Read from
+    the latter, the floor here would bind the cap and warn the run to enable the x64 it has.
+    """
+    config = d.DiagnosticConfig()
+    V_tiny = np.diag([1e-12, 1e-12])  # SEs of 1e-6 on coordinates of order one
+    g_tilde = _affine_map_rooted_at(B_SMALL, ETA_SMALL)
+    bread_factored = d.factor_bread(B_SMALL)
+    with _float64():
+        eta32 = jnp.asarray(ETA_SMALL, dtype=jnp.float32)
+        assert (eta32 + jnp.asarray(np.zeros(2))).dtype == jnp.float64
+        g0 = np.asarray(g_tilde(eta32), dtype=np.float64)
+        floor = _measure_small(g_tilde, eta32, g0, bread_factored, config, V_hat=V_tiny)
+    with _float32():
+        eta32_off = jnp.asarray(ETA_SMALL)
+        g0_off = np.asarray(g_tilde(eta32_off), dtype=np.float64)
+        floor_off = _measure_small(
+            g_tilde, eta32_off, g0_off, bread_factored, config, V_hat=V_tiny
+        )
+
+    promoted = ETA_SMALL.astype(np.float32).astype(np.float64)
+    expected_bound = float(
+        np.sum(0.5 * np.spacing(np.abs(promoted)) * np.linalg.norm(B_SMALL, axis=0))
+    )
+    assert floor.rounding_bound == pytest.approx(expected_bound, rel=1e-12)
+    assert floor.noise_floor < 1e-15
+    assert not floor.capped
+    # The same estimate without x64 is float32 throughout: there the floor is float32's, and at
+    # these standard errors the cap binds.
+    assert floor_off.rounding_bound > 1e8 * floor.rounding_bound
+    assert floor_off.capped
+
+
 def test_floor_below_the_relative_tolerance_changes_nothing():
     # A nonlinear map, so the chord iterations and the divergence guard do real work.
     b, c = 2.0, 0.3

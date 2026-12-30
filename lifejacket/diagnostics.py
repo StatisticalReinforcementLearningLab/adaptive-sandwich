@@ -2003,6 +2003,8 @@ def measure_resolve_noise_floor(
     first is usually the larger (measured 1.3e-8 against at most 2.9e-9 of arithmetic noise on the
     two-cohort example at n = 5,000). The floor is the larger of
       * rounding_bound = sum_j (half a unit in the last place of eta_hat_j) * ||B_hat[:, j]||,
+        the unit taken in the precision g_tilde receives the point in (float64 under
+        JAX_ENABLE_X64=1 even for a float32 eta_hat, which the solvers' float64 step promotes),
         a bound on the rounding term (doubled by the default factor, which also covers an
         eta_hat + d that crosses into the next binade); and
       * the largest of _NOISE_FLOOR_NUM_PROBES probe residuals
@@ -2033,8 +2035,15 @@ def measure_resolve_noise_floor(
     B = np.asarray(B_hat, dtype=np.float64)
     g0 = np.asarray(g0, dtype=np.float64)
 
-    # Half a unit in the last place of each coordinate in the precision g_tilde receives it in.
-    half_ulp = 0.5 * np.spacing(np.abs(np.asarray(eta_in))).astype(np.float64)
+    # Half a unit in the last place of each coordinate in the precision g_tilde receives it in:
+    # that of eta_hat plus a float64 step handed through jnp.asarray, as both solvers form the
+    # evaluation point. With JAX_ENABLE_X64=1 the step promotes a float32 eta_hat to float64, so
+    # eta_hat's own spacing would overstate the rounding some 5e8-fold -- and could bind the cap,
+    # whose warning asks for the x64 the run already has.
+    eval_dtype = (eta_in + jnp.asarray(np.zeros(eta_in.shape))).dtype
+    half_ulp = 0.5 * np.spacing(np.abs(np.asarray(eta_in).astype(eval_dtype))).astype(
+        np.float64
+    )
     rounding_bound = float(np.sum(half_ulp * np.linalg.norm(B, axis=0)))
 
     variances = np.diag(np.asarray(V_hat, dtype=np.float64))

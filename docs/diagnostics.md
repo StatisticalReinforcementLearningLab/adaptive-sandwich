@@ -275,8 +275,14 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   here: at any practical direction count the extreme generalized eigenvalues of a J-draw sample
   covariance carry large sampling noise under perfect linearity (the former fixed `[0.95, 1.05]`
   band failed 100.0% of 6,648 ADS-142 replicates, provably-near-affine cells included).
-- `mean_shift_se`: `||V_L^{-1/2} @ mean_j(L @ delta_j^{NL})||` (via `matrix_inv_sqrt`) -- the
-  standardized nonlinear mean shift, computed on the sub-ensemble `_mean_shift_ensemble` returns:
+- `mean_shift_se`: `||V_L^{-1/2} @ mean_j(L @ delta_j^{NL})||` (via `_mean_shift_se`) -- the
+  standardized nonlinear mean shift. `V_L` is whitened with its actual eigenvalues, so the
+  statistic does not depend on the units a target is reported in. (It used to be whitened with
+  `matrix_inv_sqrt`, whose absolute eigenvalue floor of `1e-12` understated the shift by
+  `sqrt(variance / 1e-12)` for a target with a variance below that, i.e. an SE under `1e-6`.) When
+  `V_L` has a non-finite entry, or an eigenvalue at or below `config.rank_tolerance` times its
+  largest, the statistic is `NaN` and the mean-shift gate is not evaluable (see the status logic
+  below). The statistic is computed on the sub-ensemble `_mean_shift_ensemble` returns:
   every converged row when directions are drawn unpaired, but only directions that converged with
   **both** signs when they are drawn antithetically (`mean_shift_num_rows` reports how many rows
   that leaves, and dropped incomplete pairs attach a warning). Inside a complete pair the linear

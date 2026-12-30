@@ -3481,10 +3481,12 @@ def _evaluate_wald_coverage_gate(
     draws. Which finding a firing is -- location or width -- is _tail_gate_findings' call.
 
     A gate fires on the worst bound among the targets that have one, but is evaluable only when
-    every target with a reading has a bound: a bound missing for one target (too few usable
-    resamples) leaves that target unjudged, so the gate can still fail or warn on another but
-    cannot pass. A target with no reading at all has no identified SE, hence no Wald interval to
-    judge, and the SE-ratio band already holds such a run at INDETERMINATE.
+    every requested target has both a reading and a bound. A target missing either is unjudged,
+    so the gate can still fail or warn on another target but cannot pass. A missing bound means
+    too few usable resamples. A missing reading is not only an unidentified SE, which the
+    SE-ratio band already holds at INDETERMINATE: _quantile_matching also rejects a constant
+    linearized or re-solved sample -- possible with discrete multipliers and few directions --
+    and a target it could not read is no more judged than one it could not bound.
     """
     warn_level, fail_level = _wald_coverage_levels(config)
     metrics: dict[str, Any] = {
@@ -3498,11 +3500,11 @@ def _evaluate_wald_coverage_gate(
         ("wald_total", "total", "total_upper"),
     ):
         points, uppers = readings[point_key], readings[upper_key]
-        identified = [label for label in points if not math.isnan(points[label])]
         bounds = {
             label: uppers[label]
-            for label in identified
-            if not math.isnan(uppers.get(label, math.nan))
+            for label in points
+            if not math.isnan(points[label])
+            and not math.isnan(uppers.get(label, math.nan))
         }
         worst_target = min(bounds, key=bounds.__getitem__) if bounds else ""
         worst_upper = bounds[worst_target] if bounds else math.nan
@@ -3513,8 +3515,7 @@ def _evaluate_wald_coverage_gate(
                 f"{prefix}_worst": points[worst_target] if bounds else math.nan,
                 f"{prefix}_worst_upper": worst_upper,
                 f"{prefix}_worst_target": worst_target,
-                f"{prefix}_gate_evaluable": bool(identified)
-                and len(bounds) == len(identified),
+                f"{prefix}_gate_evaluable": bool(points) and len(bounds) == len(points),
                 f"{prefix}_warned": bool(bounds and worst_upper < warn_level),
                 f"{prefix}_failed": bool(bounds and worst_upper < fail_level),
             }
@@ -3612,20 +3613,22 @@ def _total_as_location_quote(
     return target, readings.get(target, math.nan), bounds.get(target, math.nan)
 
 
-def _tail_targets_without_bound(gate: dict[str, Any], prefix: str) -> list[str]:
+def _tail_targets_unjudged(gate: dict[str, Any], prefix: str) -> list[str]:
     """
-    The targets a tail gate (prefix wald_coverage, wald_width or wald_total) has a reading for
-    but no upper bound -- too few usable resamples -- which leave the gate unevaluable: it can
+    The targets a tail gate (prefix wald_coverage, wald_width or wald_total) could not judge --
+    no reading, or a reading with no upper bound -- which leave the gate unevaluable: it can
     still fail or warn on the other targets, but cannot pass.
     """
     readings = gate.get(f"{prefix}_by_target") or {}
     bounds = gate.get(f"{prefix}_upper_by_target") or {}
+
+    def missing(value: Any) -> bool:
+        return value is None or math.isnan(value)
+
     return [
         label
         for label, reading in readings.items()
-        if reading is not None
-        and not math.isnan(reading)
-        and (bounds.get(label) is None or math.isnan(bounds[label]))
+        if missing(reading) or missing(bounds.get(label))
     ]
 
 
@@ -3670,9 +3673,9 @@ def _wald_coverage_criteria(gate: dict[str, Any]) -> list[CriterionResult]:
                 f"worst {gate[f'{prefix}_worst']:.1%} ({gate[f'{prefix}_worst_target']}); "
                 f"bound {gate[f'{prefix}_worst_upper']:.1%}"
             )
-            unbounded = _tail_targets_without_bound(gate, prefix)
-            if unbounded:
-                value += f"; no bound for {', '.join(unbounded)}"
+            unjudged = _tail_targets_unjudged(gate, prefix)
+            if unjudged:
+                value += f"; not judged on {', '.join(unjudged)}"
         else:
             value = "not evaluable on this ensemble"
         for level_key, tier, severity, cost in (
@@ -4783,19 +4786,19 @@ def check_multiplier_bootstrap(
                 "check is INDETERMINATE rather than passed."
             )
         if not wald_coverage_gate_evaluable:
-            unbounded = list(
+            unjudged = list(
                 dict.fromkeys(
                     label
                     for prefix in ("wald_coverage", "wald_width", "wald_total")
-                    for label in _tail_targets_without_bound(wald_coverage, prefix)
+                    for label in _tail_targets_unjudged(wald_coverage, prefix)
                 )
             )
             warnings_list.append(
-                "The bootstrap tail-coverage gates could not be evaluated for "
+                "The bootstrap tail-coverage gates could not judge "
                 + (
-                    f"target(s) {', '.join(unbounded)} (too few usable resamples to bound "
-                    "their readings)"
-                    if unbounded
+                    f"target(s) {', '.join(unjudged)} (no reading, or too few usable "
+                    "resamples to bound one)"
+                    if unjudged
                     else "any target"
                 )
                 + ", so the check is INDETERMINATE rather than passed."

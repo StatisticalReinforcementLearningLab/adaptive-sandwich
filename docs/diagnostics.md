@@ -389,9 +389,11 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   re-reading it on `config.tail_coverage_resamples` (default `200`) resamples of the ensemble's
   perturbations, a direction's two signs drawn together. A gate fires at a level only when the
   bound is below it: the coverage is short with confidence, not just in this ensemble's tail
-  draws. It fires on the lowest bound among the targets, but can pass only when every target
-  with a reading has a bound: one whose bound could not be formed (too few usable resamples) is
-  unjudged, so the gate is unevaluable, though it still fails or warns on another target -- its
+  draws. It fires on the lowest bound among the targets, but can pass only when every target has
+  both a reading and a bound. A target missing either is unjudged: it has no reading when its SE
+  is unidentified or the matching rejects a constant linearized or re-solved sample (possible
+  with discrete multipliers and few directions), and no bound when too few resamples were usable.
+  The gate is then unevaluable, though it still fails or warns on another target -- its
   summary row then shows that measured `[fail]` or `[warn]`, naming the unjudged target, not
   `[not evaluated]`, which is kept for a gate that neither concluded nor found a shortfall. In the
   two-cohort example at n = 250 to 5,000 the three readings themselves fell below the warn level
@@ -542,7 +544,7 @@ deviation -- the case an SE ratio inside its band can hide), or the tail-total b
 re-solve failure fraction exceeds the target without the lower bound confirming it -- fragility
 suspected but not measured, and the converged subset is optimistically selected. Else `indeterminate` if a gate could not be fully evaluated -- any target in
 `se_ratio_band_unevaluable_targets`, an unavailable null band, a suppressed/unavailable
-mean-shift gate, or a tail-coverage bound missing for a target that has a reading -- because with no SE comparison
+mean-shift gate, or a tail-coverage reading or bound missing for a target -- because with no SE comparison
 performed for some target there is nothing left
 to have passed (a below-band ratio elsewhere is still reported as a warning in that case). Else
 `warning` if any ratio falls below the band (sandwich SE overstated -- the **conservative**

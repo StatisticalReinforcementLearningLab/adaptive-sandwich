@@ -4961,7 +4961,7 @@ def test_a_failure_measured_on_one_target_shows_as_failed_when_another_has_no_bo
         ("warn", False),
     ]
     assert all(
-        row.value == "worst 90.0% (theta_0); bound 91.0%; no bound for theta_1"
+        row.value == "worst 90.0% (theta_0); bound 91.0%; not judged on theta_1"
         for row in rows
     )
 
@@ -4975,7 +4975,7 @@ def test_a_gate_with_no_shortfall_and_a_missing_bound_is_not_evaluated():
     )
     rows = _location_rows(gate)
     assert [row.ok for row in rows] == [None, None]
-    assert all(row.value.endswith("; no bound for theta_1") for row in rows)
+    assert all(row.value.endswith("; not judged on theta_1") for row in rows)
     no_bounds = _gate(
         {"theta_0": 0.95},
         {"theta_0": math.nan},
@@ -5006,7 +5006,80 @@ def test_an_unevaluable_tail_gate_names_the_target_it_could_not_bound(monkeypatc
     )
     assert result.status == CheckStatuses.INDETERMINATE
     assert any(
-        "could not be evaluated for target(s) theta_0 (too few usable resamples" in w
+        "could not judge target(s) theta_0 (no reading, or too few usable resamples"
+        in w
         for w in result.warnings
     )
     assert not any("for any target" in w for w in result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# 30. REGRESSION (PR #79, Copilot re-review of ea59916): a tail gate's completeness rule asked a
+#     bound only of the targets that had a reading, on the premise that a missing reading means
+#     an unidentified SE. But _quantile_matching also rejects a constant linearized or re-solved
+#     sample with a finite SE -- possible with discrete multipliers and few directions -- so with
+#     another target healthy all three gates read evaluable and the run could certify without
+#     judging that target. Every requested target now needs a reading and a bound.
+# ---------------------------------------------------------------------------
+
+
+def _readings_with_an_unreadable_target(unreadable_linear, unreadable_resolved):
+    rng = np.random.default_rng(0)
+    n = 100
+    healthy = rng.normal(size=n)
+    pattern = [(1.0, j) for j in range(n)]
+    return d._tail_coverage_readings(
+        np.column_stack([healthy, unreadable_linear(n, rng)]),
+        np.column_stack([healthy, unreadable_resolved(n, rng)]),
+        pattern,
+        np.array([1.0, 1.0]),
+        ["theta_0", "theta_1"],
+        d.DiagnosticConfig(),
+        7,
+    )
+
+
+@pytest.mark.parametrize(
+    ("unreadable_linear", "unreadable_resolved"),
+    [
+        pytest.param(
+            lambda n, rng: np.zeros(n),
+            lambda n, rng: rng.choice([-0.5, 0.5], size=n),
+            id="constant linearized draws",
+        ),
+        pytest.param(
+            lambda n, rng: rng.normal(size=n),
+            lambda n, rng: np.full(n, 0.3),
+            id="constant re-solves",
+        ),
+    ],
+)
+def test_a_target_the_matching_cannot_read_leaves_the_tail_gates_unevaluable(
+    unreadable_linear, unreadable_resolved
+):
+    readings = _readings_with_an_unreadable_target(
+        unreadable_linear, unreadable_resolved
+    )
+    assert math.isnan(readings["location"]["theta_1"])
+    assert not math.isnan(readings["location"]["theta_0"])
+    gate = d._evaluate_wald_coverage_gate(readings, d.DiagnosticConfig())
+    for prefix in ("wald_coverage", "wald_width", "wald_total"):
+        assert gate[f"{prefix}_gate_evaluable"] is False
+        assert not gate[f"{prefix}_warned"]
+    assert d._tail_gate_findings(gate)["evaluable"] is False
+    rows = d._wald_coverage_criteria(gate)
+    assert all(row.ok is None for row in rows)
+    assert all(row.value.endswith("; not judged on theta_1") for row in rows)
+
+
+def test_a_failure_measured_on_one_target_still_fails_beside_an_unread_one():
+    gate = _gate(
+        {"theta_0": 0.90, "theta_1": math.nan},
+        {"theta_0": 0.91, "theta_1": math.nan},
+        {"theta_0": 0.95, "theta_1": math.nan},
+        {"theta_0": 0.96, "theta_1": math.nan},
+    )
+    assert gate["wald_coverage_failed"]
+    assert not gate["wald_coverage_gate_evaluable"]
+    assert d._tail_targets_unjudged(gate, "wald_coverage") == ["theta_1"]
+    assert [row.ok for row in _location_rows(gate)] == [False, False]

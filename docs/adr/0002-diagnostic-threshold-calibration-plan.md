@@ -1053,7 +1053,14 @@ attributed to. And a gate that failed on one target while another lacked a bound
 status already counted -- showed `[not evaluated]` in the summary; it now shows the measured
 `[fail]` or `[warn]` and names the target it could not judge. Neither changed a verdict: the
 first arises only when a tail-shape gate fires, whose width finding already sets it, and the
-second is display only.
+second is display only. A further review found the completeness rule itself too narrow: it
+asked a bound only of the targets that had a reading, on the premise that a missing reading
+means an unidentified SE, but the quantile matching also rejects a constant linearized or
+re-solved sample with a finite SE -- possible with discrete multipliers and few directions -- so
+with another target healthy the gates read evaluable without judging that one. A gate is now
+evaluable only when every requested target has both a reading and a bound. With one target, as
+in both validation designs, a missing reading already left the gates unevaluable, so nothing
+there changes.
 
 Validation, re-read offline from saved bootstrap draws on the same two designs -- the
 two-cohort design now also at n=250 and n=500, and the mixed-effects design over all 140 seeds.

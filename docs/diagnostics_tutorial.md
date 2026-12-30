@@ -400,7 +400,7 @@ warns below `94.0%` and fails below `92.1%` -- the coverages the two mean-shift 
 -- judged at an upper confidence bound from resampling the ensemble, because a reading rests on
 the few draws past the 2.5%/97.5% points: without the bound they fell below the warn level on
 8-20% of an ordinary design's runs, at every sample size, with no effect on those runs'
-coverage. A gate passes only when every target with a reading has a bound.
+coverage. A gate passes only when every target has both a reading and a bound.
 
 The floors are set from Wald coverage, which is the whole consequence of the statistic: `b_L` is
 a bias of the estimate in units of its own SE, so a nominal-95% interval centred on it covers

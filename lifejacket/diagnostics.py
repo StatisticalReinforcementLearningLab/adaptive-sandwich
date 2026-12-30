@@ -1959,6 +1959,29 @@ def no_resolve_noise_floor() -> ResolveNoiseFloor:
     )
 
 
+def _joint_se_gain(V_L: np.ndarray, M: np.ndarray, rank_tolerance: float) -> float:
+    """
+    ||V_L^{-1/2} M||_2 -- the most a unit vector through M can move the targets, in their joint
+    (Mahalanobis) SE metric -- or NaN when V_L cannot be inverted safely: a non-finite entry, or
+    an eigenvalue at or below rank_tolerance times the largest (the suite's own rank criterion;
+    see joint_mahalanobis_correction).
+
+    Built from V_L's actual eigenvalues. matrix_inv_sqrt clips them at an absolute 1e-12, so for
+    a target whose variance is below that it understates the gain -- 100-fold at a variance of
+    1e-16 -- and loosens any bound built on the gain by the same factor.
+    """
+    V_L = np.asarray(V_L, dtype=np.float64)
+    if V_L.size == 0 or not np.all(np.isfinite(V_L)):
+        return math.nan
+    eigvals, eigvecs = np.linalg.eigh(0.5 * (V_L + V_L.T))
+    max_eig = float(eigvals[-1])
+    if not (max_eig > 0 and eigvals[0] > rank_tolerance * max_eig):
+        return math.nan
+    whitened = (eigvecs / np.sqrt(eigvals)).T @ np.asarray(M, dtype=np.float64)
+    gain = float(np.linalg.norm(whitened, 2))
+    return gain if math.isfinite(gain) else math.nan
+
+
 def measure_resolve_noise_floor(
     g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
     eta_hat: jnp.ndarray,
@@ -1993,7 +2016,8 @@ def measure_resolve_noise_floor(
     residual of that size could move some target by more than nonlinear_solver_noise_floor_max_se
     of its standard error -- the worst case over residual directions, through the first-order map
     r -> L B_hat^{-1} r measured in the targets' joint (Mahalanobis) metric, which bounds every
-    single target's |shift| / SE as well. When that map cannot be formed the tolerance is 0, i.e.
+    single target's |shift| / SE as well. When that map cannot be formed -- including when the
+    targets' covariance cannot be inverted safely (_joint_se_gain) -- the tolerance is 0, i.e.
     the relative test alone, exactly as before this floor existed.
 
     In float64 the rounding and arithmetic terms all but vanish, and the probes mostly measure
@@ -2040,7 +2064,7 @@ def measure_resolve_noise_floor(
     try:
         L_B_inv = solve_with_bread_transpose(bread_factored, np.asarray(L).T).T
         V_L = np.asarray(L) @ np.asarray(V_hat, dtype=np.float64) @ np.asarray(L).T
-        gain = float(np.linalg.norm(matrix_inv_sqrt(V_L) @ L_B_inv, 2))
+        gain = _joint_se_gain(V_L, L_B_inv, config.rank_tolerance)
     except (np.linalg.LinAlgError, ValueError):
         gain = math.nan
 

@@ -266,6 +266,10 @@ def test_cap_binds_when_the_floor_is_large_in_standard_errors_and_says_so():
     assert floor.absolute_tolerance < (
         config.nonlinear_solver_noise_floor_factor * floor.noise_floor
     )
+    # The promise itself, checked directly: a residual of that size moves no target by more than
+    # max_se of its standard error. These variances (9e-14, 2.5e-13) sit below the 1e-12 at which
+    # matrix_inv_sqrt clips eigenvalues, so a gain built on it let the cap through at ~0.03 SE.
+    _assert_cap_holds(floor, B_SMALL, np.eye(2), tiny_V, config)
 
     warnings_list = []
     metrics = d._resolve_accounting_metrics_and_warnings(
@@ -283,6 +287,69 @@ def test_cap_binds_when_the_floor_is_large_in_standard_errors_and_says_so():
     assert any("JAX_ENABLE_X64=1" in warning for warning in warnings_list)
     assert metrics["resolve_noise_floor"]["capped"] is True
     assert metrics["num_noise_floor_accepted_trials"] == 3
+
+
+def _assert_cap_holds(floor, B, L, V_hat, config):
+    """At the accepted tolerance, the first-order shift r -> L B^{-1} r moves no target by more
+    than max_se of its SE, whatever the residual's direction -- and no contrast either."""
+    L_B_inv = np.asarray(L) @ np.linalg.inv(np.asarray(B))
+    V_L = np.asarray(L) @ np.asarray(V_hat) @ np.asarray(L).T
+    max_se = config.nonlinear_solver_noise_floor_max_se
+    per_target = floor.absolute_tolerance * np.linalg.norm(L_B_inv, axis=1)
+    assert np.all(per_target / np.sqrt(np.diag(V_L)) <= max_se * (1 + 1e-9))
+    eigvals, eigvecs = np.linalg.eigh(V_L)
+    joint = np.linalg.norm((eigvecs / np.sqrt(eigvals)).T @ L_B_inv, 2)
+    assert floor.absolute_tolerance * joint <= max_se * (1 + 1e-9)
+
+
+def test_cap_holds_for_a_target_variance_far_below_the_eigenvalue_clip():
+    # The re-review's example: B = L = 1 and a target variance of 1e-16, so a unit residual moves
+    # the target 1e8 standard errors and the cap is 0.01 / 1e8 = 1e-10. With eigenvalues clipped
+    # at 1e-12 the gain read 1e6 and the cap 1e-8, at which an accepted residual of 5e-9 was a
+    # 0.5 SE shift.
+    config = d.DiagnosticConfig()
+    B = np.array([[1.0]])
+    V_hat = np.array([[1e-16]])
+    assert d._joint_se_gain(V_hat, B, config.rank_tolerance) == pytest.approx(1e8)
+    with _float32():
+        g_tilde = _affine_map_rooted_at(B, np.array([1.0]))
+        eta_hat = jnp.asarray([1.0])
+        g0 = np.asarray(g_tilde(eta_hat), dtype=np.float64)
+        floor = d.measure_resolve_noise_floor(
+            g_tilde, eta_hat, g0, B, d.factor_bread(B), np.eye(1), V_hat, config
+        )
+    assert floor.capped
+    assert floor.absolute_tolerance == pytest.approx(
+        config.nonlinear_solver_noise_floor_max_se / 1e8
+    )
+    assert floor.noise_floor_se == pytest.approx(floor.noise_floor * 1e8)
+    _assert_cap_holds(floor, B, np.eye(1), V_hat, config)
+
+
+@pytest.mark.parametrize(
+    "V_hat",
+    [
+        pytest.param(np.full((2, 2), 0.03**2), id="singular"),
+        pytest.param(np.diag([0.03**2, 0.0]), id="a zero variance"),
+        pytest.param(np.diag([0.03**2, np.nan]), id="non-finite"),
+    ],
+)
+def test_floor_is_disabled_when_the_target_covariance_cannot_be_inverted(V_hat):
+    # No safe bound on how far a residual moves the targets, so no absolute tolerance: the
+    # relative test alone, as before the floor existed. The floor is still measured and reported.
+    config = d.DiagnosticConfig()
+    with _float32():
+        g_tilde, eta_hat, g0, bread_factored, _, _ = _small_draw_problem()
+        floor = _measure_small(
+            g_tilde, eta_hat, g0, bread_factored, config, V_hat=V_hat
+        )
+    assert floor.noise_floor > 0
+    assert floor.absolute_tolerance == 0.0
+    assert not floor.capped
+    assert math.isnan(floor.noise_floor_se)
+    assert math.isnan(
+        d._joint_se_gain(V_hat, np.linalg.inv(B_SMALL), config.rank_tolerance)
+    )
 
 
 def test_uncapped_floor_adds_no_warning():

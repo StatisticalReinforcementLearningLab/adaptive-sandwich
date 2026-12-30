@@ -275,7 +275,10 @@ rounding and for an `eta_hat + d` in a binade with twice the spacing. The absolu
 so that a residual of its size cannot move any target by more than
 `config.nonlinear_solver_noise_floor_max_se` (default `0.01`, the same allowance
 `root_error_tolerance_se` gives the estimate itself) of its standard error, to first order and in
-the worst direction. When the cap binds, the check warns and suggests rerunning with
+the worst direction. The cap is computed from the targets' covariance with its actual eigenvalues;
+when that covariance cannot be inverted safely -- a zero or non-finite variance, or an eigenvalue
+at or below `rank_tolerance` times the largest -- there is no safe bound, and the absolute term is
+dropped (the relative test alone). When the cap binds, the check warns and suggests rerunning with
 `JAX_ENABLE_X64=1`. The divergence abort's guard scales with the same effective tolerance. A solve
 whose relative tolerance already sits above the floor runs exactly as before. In float64 the floor
 is about `1e-8` of a typical draw's perturbation, so it practically never binds, and on the

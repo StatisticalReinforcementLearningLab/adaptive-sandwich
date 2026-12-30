@@ -2683,9 +2683,11 @@ def _resolve_accounting_metrics_and_warnings(
     never be mistaken for a complete one.
 
     It also reports the floating-point floor the re-solves were held to (resolve_noise_floor, see
-    measure_resolve_noise_floor) and how many converged trials needed it -- i.e. would have been
-    counted as root failures under the relative tolerance alone -- with a warning when that floor
-    was too large in SE terms to be absorbed in full.
+    measure_resolve_noise_floor) and how many converged trials had a step accepted on that floor,
+    with its residual still above the relative tolerance -- not a count of root failures the floor
+    prevented, since without it such a step would have kept iterating and might yet have met the
+    relative tolerance -- with a warning when that floor was too large in SE terms to be absorbed
+    in full.
 
     num_trials is already the EXECUTED count in both callers (they measure the flag lists, not the
     plan), so root_failure_fraction and every Clopper-Pearson bound are computed on what was really

@@ -345,8 +345,10 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   exhausting their iteration budget. All four are described under "What the re-solve checks cost"
   below; every fraction above is computed against `num_trials`, i.e. against what was run.
   `resolve_noise_floor` reports the floating-point floor the solves were held to (see above) and
-  `num_noise_floor_accepted_trials` how many converged solves needed it, that is, how many the
-  relative tolerance alone would have counted as root failures.
+  `num_noise_floor_accepted_trials` how many converged solves had a step accepted on the floor,
+  with its residual still above the relative tolerance. It is not a count of root failures the
+  floor prevented: without the floor such a step would have kept iterating, and might yet have met
+  the relative tolerance.
 
 **Status logic** (precedence matters). First, **confirmed fragility fails outright**: when the
 failure fraction's one-sided Clopper-Pearson *lower* bound (`clopper_pearson_lower_bound`, at

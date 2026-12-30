@@ -8,9 +8,18 @@ on:
   pull_request:
     branches: [main]
 
+# DIAGNOSTIC VERSION, NOT FOR MERGING.  Runs the four stored-value integration tests on
+# both runner images, three jobs each, prints each job's CPU model, and uploads what each
+# test wrote, to measure how close each comparison in tests/utils.py comes to its tolerance.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        rep: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -25,10 +34,29 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra dev
 
-      - name: Run integration tests
-        # continue-on-error: true
-        run: uv run python -m pytest tests/integration_tests
+      - name: Platform info
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)"
+          ldd --version | head -1
+          uv run python -c "import sys, platform; print(sys.version); print(platform.platform())"
 
-      # - name: Check simulated_data directory contents
-      #   run: |
-      #     ls -Rla /home/runner/work/adaptive-sandwich/adaptive-sandwich/simulated_data || echo "Directory does not exist or is empty"
+      # The pipeline fixture empties simulated_data before each run, so run the tests one
+      # at a time and copy each one's outputs aside before the next replaces them.
+      - name: Run the stored-value tests one at a time, keeping each one's outputs
+        run: |
+          rc=0
+          for d in tests/integration_tests/test_RL_center_*/; do
+            name=$(basename "$d")
+            uv run python -m pytest "$d" || rc=1
+            mkdir -p "observed/$name"
+            find tests/simulators_and_runners/simulated_data -path '*exp=1*' \( -name 'debug_pieces.pkl' -o -name 'analysis.pkl' -o -name 'study_df.pkl' \) -exec cp {} "observed/$name/" \;
+          done
+          exit $rc
+
+      - name: Upload observed outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: observed-${{ matrix.os }}-rep${{ matrix.rep }}
+          path: observed
+          retention-days: 7

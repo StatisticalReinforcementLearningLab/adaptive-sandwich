@@ -995,12 +995,17 @@ operating characteristics the ADS-142 experiments measured for it (see the
   another unresolved problem.
 - `conservative` -- clean except that a calibrated conservatism signal fired (bootstrap
   below-band, or the influence `n_eff` floor): direction trustworthy, width likely inflated.
-  The ADR 0003 percentile refit bootstrap is the interval-level remedy. A bootstrap `warning`
+  The ADR 0003 percentile refit bootstrap is the interval-level remedy, unless a location
+  finding is also present: no interval in the package is validated for the two together. A
+  bootstrap `warning`
   driven ONLY by location warnings (the mean-shift warn tier, the tail-location or tail-total
   bound below its warn level) does not reach this rung: it says the interval is off center, not that its
   width is inflated, so it leaves the verdict `certified` and surfaces as a CAVEAT line instead.
   Neither does a tail-shape warning, which says the interval is too NARROW for the re-solves'
-  tails -- the opposite of what this verdict reports; it gets its own CAVEAT line.
+  tails -- the opposite of what this verdict reports; it gets its own CAVEAT line. That line
+  points to the percentile refit bootstrap only when neither re-solve check also found a
+  location shift; beside one, it says that no interval in the package is validated for the
+  two together, since the percentile interval moves the same way as the shift.
   Because that line calls the interval "usable", it is printed only under a verdict that says to
   report (`certified` or `conservative`): a warn-tier location finding on a run held back by
   anything else gets no CAVEAT line, only its own rows in the check table.

@@ -4545,6 +4545,10 @@ def test_a_width_warning_replaces_the_location_caveat():
     assert "VARIANCE was confirmed" not in text
     assert "heavier than their standard deviation implies" in text
     assert "cover about 92.7% of them" in text
+    # With the location caveat withheld, the width caveat must not send the reader to the
+    # percentile interval, which moves the same way as the shift (section 32).
+    assert "percentile_bootstrap_ci" not in text
+    assert "validated to correct for the two together" in text
 
 
 def test_no_width_caveat_under_a_verdict_that_does_not_report():
@@ -5158,3 +5162,36 @@ def test_the_verdict_key_names_no_remedy_for_a_location_finding():
     cause = d._VERDICT_KEY_CAUSES[DiagnosticVerdicts.NOT_CERTIFIED]
     assert "re-center" not in cause
     assert "no interval in this package is validated to correct for it" in cause
+
+
+# ---------------------------------------------------------------------------
+# 32. REGRESSION (PR #79, Copilot re-review of 82d4a05): with a location warning beside a
+#     tail-shape warning, the location caveat is withheld (a width finding is not a
+#     location-only one), and the width caveat still told the reader to report the percentile
+#     interval, which moves the same way as the shift. It now points there only when neither
+#     re-solve check found a location shift.
+# ---------------------------------------------------------------------------
+
+
+def test_a_width_caveat_alone_still_points_to_the_percentile_interval():
+    report = _report_with_verdict({"multiplier_bootstrap": _width_warning_check(0.93)})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    text = _next_step_text(report)
+    assert "heavier than their standard deviation implies" in text
+    assert "report percentile_bootstrap_ci" in text
+    assert "validated to correct for the two together" not in text
+
+
+def test_a_location_warning_in_the_other_check_also_withholds_the_percentile_pointer():
+    report = _report_with_verdict(
+        {
+            "multiplier_bootstrap": _width_warning_check(0.93),
+            "exact_nonlinear_perturbation": _warn_tier("exact_nonlinear_perturbation"),
+        }
+    )
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    text = _next_step_text(report)
+    assert "heavier than their standard deviation implies" in text
+    assert "VARIANCE was confirmed" not in text
+    assert "percentile_bootstrap_ci" not in text
+    assert "validated to correct for the two together" in text

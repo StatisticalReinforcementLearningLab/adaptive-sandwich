@@ -1111,8 +1111,11 @@ NEXT STEP says not to report the Wald interval as a 95% interval and that the pe
 interval is no correction, the warning tier's CAVEAT states the expected coverage and stops, and
 the findings say that no validated correction exists. A BCa interval, which ADR 0003 lists as
 untested, is the natural candidate to study. The tail-shape caveat still points to the
-percentile interval: for a symmetric tail distortion, the kind that gate isolates, the
-percentile and basic intervals coincide.
+percentile interval when neither re-solve check also found a location shift: for a symmetric
+tail distortion, the kind that gate isolates, the percentile and basic intervals coincide. A
+further review found it pointing there beside a location warning too, whose own caveat a width
+finding withholds; it now says instead that no interval in the package is validated for the
+two together.
 
 **Caveats.** The floors' recalibration rests on one design at n=100 plus the stored ADS-142
 cells, whose values predate the complete-pairs fix, and the only cell with known undercoverage,

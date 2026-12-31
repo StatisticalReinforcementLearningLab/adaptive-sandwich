@@ -995,9 +995,15 @@ operating characteristics the ADS-142 experiments measured for it (see the
   another unresolved problem.
 - `conservative` -- clean except that a calibrated conservatism signal fired (bootstrap
   below-band, or the influence `n_eff` floor): direction trustworthy, width likely inflated.
-  The ADR 0003 percentile refit bootstrap is the interval-level remedy, unless a location
-  finding is also present: no interval in the package is validated for the two together. A
-  bootstrap `warning`
+  The ADR 0003 percentile refit bootstrap is the suggested way to get a narrower interval, with
+  two limits. ADR 0003 tested it on clipped-policy designs where the Wald interval undercovered,
+  and on fixed-policy controls, never on a design whose variance the sandwich overstates. And its
+  interval follows the re-solved estimates, so a bias in the estimate shifts it away from the
+  true value. A quiet location check does not rule out a bias below its threshold. On the premise
+  the location gates use to quote coverage, such a bias can leave the percentile interval well
+  below 95% while the wider Wald interval still covers more than 95% (the ADR 0002 addendum has
+  an example). When a location finding is also present, no interval in the package is
+  validated for the two together. A bootstrap `warning`
   driven ONLY by location warnings (the mean-shift warn tier, the tail-location or tail-total
   bound below its warn level) does not reach this rung: it says the interval is off center, not that its
   width is inflated, so it leaves the verdict `certified` and surfaces as a CAVEAT line instead.

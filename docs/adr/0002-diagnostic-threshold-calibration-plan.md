@@ -1130,6 +1130,28 @@ So the tail-shape caveat names no remedy either. When a location warning accompa
 own caveat a width finding withholds, it also says that the re-solved estimates were found off
 center.
 
+**The CONSERVATIVE advice.** The diagnostics guide named the percentile refit bootstrap as the
+interval-level remedy after a `conservative` verdict, unless a location finding was also
+present. That advice predates this addendum and nothing printed carries it, but the reasoning
+above applies to it too. ADR 0003 tested the interval on clipped-policy designs where the Wald
+interval undercovered, and on fixed-policy controls, never on a design whose variance the
+sandwich overstates. And a quiet location check does not rule out a bias below its threshold;
+the percentile interval moves with such a bias, while the inflated Wald interval has room to
+absorb it. On the premise above, for one target whose sandwich SE is 20% larger than the
+estimate's true standard deviation, with shifts measured in that SE (0.30 SE is the mean-shift
+warning floor), each interval covers:
+
+| shift | Wald interval | percentile interval |
+| --- | --- | --- |
+| 0 SE | 98.1% | 95.0% |
+| 0.10 SE | 98.0% | 94.3% |
+| 0.20 SE | 97.8% | 92.3% |
+| 0.29 SE | 97.4% | 89.3% |
+
+So the guide and the `DiagnosticVerdicts` docstring keep the percentile interval as the
+suggested way to get a narrower interval but state both limits, and the guide still says that
+no interval is validated when a location finding is present.
+
 **Caveats.** The floors' recalibration rests on one design at n=100 plus the stored ADS-142
 cells, whose values predate the complete-pairs fix, and the only cell with known undercoverage,
 U5@25, sits entirely above 0.50 SE: beyond the mixed-effects design itself, nothing tests the

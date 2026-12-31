@@ -130,6 +130,46 @@ class DiagnosticConfig:
     # tighter than ~1e-5 relative is generally unreachable at float32 precision.
     nonlinear_solver_tolerance: float = 1e-5
 
+    # Absolute floor under nonlinear_solver_tolerance. The tolerance above is RELATIVE to the
+    # perturbation ||s_j||, but the smallest residual a re-solve can reach is ABSOLUTE. g_tilde is
+    # evaluated at eta_hat + d rounded to its input precision, so the residual carries B_hat times
+    # that rounding (up to half a unit in the last place of each coordinate of eta_hat), plus
+    # g_tilde's own arithmetic noise, and neither shrinks with s_j. A draw that happens to have a
+    # small ||s_j|| is therefore asked for a residual float32 cannot deliver: it stalls at the
+    # floor until its iteration budget runs out and is counted as a root failure, although its
+    # iterate is as accurate as float32 allows. ||s_j|| shrinks like 1/sqrt(n) while the floor
+    # does not, so the larger the study, the more draws fail this way.
+    #
+    # Measured on the two-cohort example (examples/two_cohort, n = 5,000, rho = 0.1): every failed
+    # bootstrap re-solve had ||s_j|| between 0.03 and 0.17 of the median draw's and stalled at an
+    # absolute residual of 1.4e-8 to 1.8e-8. The rounding term alone reaches 1.3e-8 there; the
+    # arithmetic noise is at most 2.9e-9. One to three percent of draws failing this way exceeded
+    # bad_direction_probability_target, and in float32 the verdict was NOT CERTIFIED or INVALID in
+    # 89 of 100 simulated deployments, against 7 of the same 100 in float64. With this floor,
+    # float32 returns the float64 verdict in all 100.
+    #
+    # So the suite measures the floor once per run (measure_resolve_noise_floor), and both re-solve
+    # checks accept a continuation step once its residual is below
+    #     max(nonlinear_solver_tolerance * ||s_j||,
+    #         nonlinear_solver_noise_floor_factor * measured floor),
+    # with the second term capped so that a residual of its size can move no target by more than
+    # nonlinear_solver_noise_floor_max_se of that target's standard error (first order, worst
+    # direction). A draw whose relative tolerance already sits above the floor -- most draws in
+    # float32, and in float64 every draw of practical size -- runs exactly as before. A factor of 0
+    # disables the floor and restores the relative test alone.
+    #   factor -- the measured floor is the larger of a worst-case bound on the rounding term and
+    #             the largest of eight probe residuals. 2x it leaves room for the arithmetic noise
+    #             on top of the rounding and for an eta_hat + d that has crossed into a binade with
+    #             twice the spacing, so a step at the floor is accepted at once instead of after a
+    #             lucky dip.
+    #   max_se -- the same allowance root_error_tolerance_se gives the estimate itself, and an order
+    #             below the 0.1 SE mean- and quantile-shift gates applied to re-solved roots, so
+    #             accepting at the floor cannot move a gated statistic by a visible amount. When the
+    #             cap binds, the rounding is itself large in SE terms, and the check says so:
+    #             rerun with JAX_ENABLE_X64=1.
+    nonlinear_solver_noise_floor_factor: float = 2.0
+    nonlinear_solver_noise_floor_max_se: float = 0.01
+
     # Divergence abort for the chord-Newton inner loop of solve_exact_perturbation. A
     # continuation step only ever fails by exhausting nonlinear_solver_max_iterations, so a step
     # that has visibly left the region where the frozen bread models g_tilde still pays the full
@@ -2226,6 +2266,209 @@ def check_local_nonlinearity(
 ###############################################################################
 
 
+# measure_resolve_noise_floor's probe plan: eight probes, i.e. eight g_tilde evaluations, against
+# the thousands a bootstrap ensemble spends. At 1e-4 standard errors the second-order term of a
+# probe is ~1e-8 of a typical draw's perturbation -- far below the floor being measured -- while
+# the step still moves each coordinate of a float32 eta_hat by several units in the last place
+# whenever that coordinate's standard error exceeds ~1% of its value. (A coordinate known more
+# precisely than that is barely moved, which can only make the measured floor smaller: the
+# conservative direction, back toward the relative test alone.)
+_NOISE_FLOOR_NUM_PROBES = 8
+_NOISE_FLOOR_PROBE_SE = 1e-4
+
+
+@dataclasses.dataclass(frozen=True)
+class ResolveNoiseFloor:
+    """
+    The floating-point floor under a re-solve's residual, and the absolute tolerance derived from
+    it (see DiagnosticConfig.nonlinear_solver_noise_floor_factor). Produced once per suite run by
+    measure_resolve_noise_floor and shared by both re-solve checks, which report it in their
+    metrics under "resolve_noise_floor".
+    """
+
+    # max(largest probe residual, rounding bound) -- an absolute residual norm, in g_tilde's units.
+    noise_floor: float
+    # sum_j (half a unit in the last place of eta_hat_j) * ||B_hat[:, j]||: the residual that
+    # rounding the evaluation point to g_tilde's input precision alone can leave.
+    rounding_bound: float
+    largest_probe_residual: float
+    # What a continuation step may stop at: noise_floor_factor * noise_floor, capped (see capped).
+    absolute_tolerance: float
+    # Worst-case first-order effect on any target of a residual of size noise_floor, in that
+    # target's standard errors. NaN when it could not be computed (absolute_tolerance is then 0).
+    noise_floor_se: float
+    # True when noise_floor_factor * noise_floor would have moved some target by more than
+    # nonlinear_solver_noise_floor_max_se and absolute_tolerance was cut back to that.
+    capped: bool
+    num_probes: int
+    num_finite_probes: int
+
+
+def no_resolve_noise_floor() -> ResolveNoiseFloor:
+    """The floor of a caller that did not measure one: the relative tolerance alone applies."""
+    return ResolveNoiseFloor(
+        noise_floor=0.0,
+        rounding_bound=0.0,
+        largest_probe_residual=0.0,
+        absolute_tolerance=0.0,
+        noise_floor_se=math.nan,
+        capped=False,
+        num_probes=0,
+        num_finite_probes=0,
+    )
+
+
+def _joint_se_gain(V_L: np.ndarray, M: np.ndarray, rank_tolerance: float) -> float:
+    """
+    ||V_L^{-1/2} M||_2 -- the most a unit vector through M can move the targets, in their joint
+    (Mahalanobis) SE metric -- or NaN when V_L cannot be inverted safely: a non-finite entry, or
+    an eigenvalue at or below rank_tolerance times the largest (the suite's own rank criterion;
+    see joint_mahalanobis_correction). For a vector M this is the vector's own length in that
+    metric, which is how _mean_shift_se uses it.
+
+    Built from V_L's actual eigenvalues. matrix_inv_sqrt clips them at an absolute 1e-12, so for
+    a target whose variance is below that it understates the gain -- 100-fold at a variance of
+    1e-16 -- and loosens any bound built on the gain by the same factor.
+    """
+    V_L = np.asarray(V_L, dtype=np.float64)
+    if V_L.size == 0 or not np.all(np.isfinite(V_L)):
+        return math.nan
+    eigvals, eigvecs = np.linalg.eigh(0.5 * (V_L + V_L.T))
+    max_eig = float(eigvals[-1])
+    if not (max_eig > 0 and eigvals[0] > rank_tolerance * max_eig):
+        return math.nan
+    whitened = (eigvecs / np.sqrt(eigvals)).T @ np.asarray(M, dtype=np.float64)
+    gain = float(np.linalg.norm(whitened, 2))
+    return gain if math.isfinite(gain) else math.nan
+
+
+def measure_resolve_noise_floor(
+    g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
+    eta_hat: jnp.ndarray,
+    g0: np.ndarray,
+    B_hat: np.ndarray,
+    bread_factored,
+    L: np.ndarray,
+    V_hat: np.ndarray,
+    config: DiagnosticConfig,
+) -> ResolveNoiseFloor:
+    """
+    Measures the smallest residual a re-solve can reach, and from it the absolute tolerance that
+    solve_exact_perturbation and solve_exact_perturbations_batched accept alongside the relative
+    one (see DiagnosticConfig.nonlinear_solver_noise_floor_factor for why both are needed).
+
+    A re-solve evaluates g_tilde at eta_hat + d formed in g_tilde's input precision, so its
+    residual g_tilde(eta_hat + d) - g0 - lam*s_j can never be smaller than two things: B_hat
+    times the rounding of that point, and the arithmetic noise inside g_tilde. In float32 the
+    first is usually the larger (measured 1.3e-8 against at most 2.9e-9 of arithmetic noise on the
+    two-cohort example at n = 5,000). The floor is the larger of
+      * rounding_bound = sum_j (half a unit in the last place of eta_hat_j) * ||B_hat[:, j]||,
+        the unit taken in the precision g_tilde receives the point in (float64 under
+        JAX_ENABLE_X64=1 even for a float32 eta_hat, which the solvers' float64 step promotes),
+        a bound on the rounding term (doubled by the default factor, which also covers an
+        eta_hat + d that crosses into the next binade); and
+      * the largest of _NOISE_FLOOR_NUM_PROBES probe residuals
+        ||g_tilde(eta_hat + e) - g0 - B_hat e||, each at a random e of _NOISE_FLOOR_PROBE_SE
+        standard errors per coordinate and formed with exactly the solver's arithmetic. At that
+        radius the root of the linearized problem IS the root to within ~1e-8 of a typical
+        perturbation, so a probe residual is what a converged re-solve's residual contains:
+        rounding plus arithmetic noise, minus g0's own noise.
+
+    The absolute tolerance is nonlinear_solver_noise_floor_factor times the floor, capped where a
+    residual of that size could move some target by more than nonlinear_solver_noise_floor_max_se
+    of its standard error -- the worst case over residual directions, through the first-order map
+    r -> L B_hat^{-1} r measured in the targets' joint (Mahalanobis) metric, which bounds every
+    single target's |shift| / SE as well. When that map cannot be formed -- including when the
+    targets' covariance cannot be inverted safely (_joint_se_gain) -- the tolerance is 0, i.e.
+    the relative test alone, exactly as before this floor existed.
+
+    In float64 the rounding and arithmetic terms all but vanish, and the probes mostly measure
+    their own second-order term, about 1e-8 of a typical draw's perturbation and so three orders
+    below nonlinear_solver_tolerance: float64 runs are unaffected in practice (bit-identical on
+    the two-cohort example).
+    """
+    factor = float(config.nonlinear_solver_noise_floor_factor)
+    if not factor > 0:
+        return no_resolve_noise_floor()
+
+    eta_in = jnp.asarray(eta_hat)
+    B = np.asarray(B_hat, dtype=np.float64)
+    g0 = np.asarray(g0, dtype=np.float64)
+
+    # Half a unit in the last place of each coordinate in the precision g_tilde receives it in:
+    # that of eta_hat plus a float64 step handed through jnp.asarray, as both solvers form the
+    # evaluation point. With JAX_ENABLE_X64=1 the step promotes a float32 eta_hat to float64, so
+    # eta_hat's own spacing would overstate the rounding some 5e8-fold -- and could bind the cap,
+    # whose warning asks for the x64 the run already has.
+    eval_dtype = (eta_in + jnp.asarray(np.zeros(eta_in.shape))).dtype
+    half_ulp = 0.5 * np.spacing(np.abs(np.asarray(eta_in).astype(eval_dtype))).astype(
+        np.float64
+    )
+    rounding_bound = float(np.sum(half_ulp * np.linalg.norm(B, axis=0)))
+
+    variances = np.diag(np.asarray(V_hat, dtype=np.float64))
+    sd = np.sqrt(np.where(np.isfinite(variances) & (variances > 0), variances, 0.0))
+    probe_residuals: list[float] = []
+    if np.any(sd > 0):
+        rng = np.random.default_rng(config.random_seed + 19)
+        for _ in range(_NOISE_FLOOR_NUM_PROBES):
+            e = _NOISE_FLOOR_PROBE_SE * sd * rng.standard_normal(sd.size)
+            # The solver's own arithmetic: eta_hat in g_tilde's precision plus the step cast to
+            # it, NOT eta_hat + e formed in float64 and cast afterwards. The rounding of that sum
+            # is part of what is being measured.
+            g_val = np.asarray(g_tilde(eta_in + jnp.asarray(e)), dtype=np.float64)
+            residual = g_val - g0 - B @ e
+            if np.all(np.isfinite(residual)):
+                probe_residuals.append(float(np.linalg.norm(residual)))
+    largest_probe = max(probe_residuals) if probe_residuals else 0.0
+    noise_floor = max(rounding_bound, largest_probe)
+    if not (math.isfinite(noise_floor) and noise_floor > 0):
+        return dataclasses.replace(
+            no_resolve_noise_floor(),
+            num_probes=_NOISE_FLOOR_NUM_PROBES,
+            num_finite_probes=len(probe_residuals),
+        )
+
+    # ||V_L^{-1/2} L B^{-1}||_2: the most a unit residual can move the targets, in joint SE units.
+    try:
+        L_B_inv = solve_with_bread_transpose(bread_factored, np.asarray(L).T).T
+        V_L = np.asarray(L) @ np.asarray(V_hat, dtype=np.float64) @ np.asarray(L).T
+        gain = _joint_se_gain(V_L, L_B_inv, config.rank_tolerance)
+    except (np.linalg.LinAlgError, ValueError):
+        gain = math.nan
+
+    requested = factor * noise_floor
+    if math.isfinite(gain) and gain > 0:
+        noise_floor_se = noise_floor * gain
+        cap = float(config.nonlinear_solver_noise_floor_max_se) / gain
+        absolute_tolerance = min(requested, cap)
+        capped = requested > cap
+    else:
+        noise_floor_se = math.nan
+        absolute_tolerance = 0.0
+        capped = False
+    return ResolveNoiseFloor(
+        noise_floor=noise_floor,
+        rounding_bound=rounding_bound,
+        largest_probe_residual=largest_probe,
+        absolute_tolerance=absolute_tolerance,
+        noise_floor_se=noise_floor_se,
+        capped=capped,
+        num_probes=_NOISE_FLOOR_NUM_PROBES,
+        num_finite_probes=len(probe_residuals),
+    )
+
+
+def _noise_floor_capped_warning(resolve_noise_floor: ResolveNoiseFloor) -> str:
+    return (
+        "The floating-point noise floor of the estimating equations is "
+        f"{resolve_noise_floor.noise_floor_se:.3g} target SEs (worst case), too large for the "
+        "re-solves to absorb: their acceptance was relaxed only up to "
+        "nonlinear_solver_noise_floor_max_se, so some re-solves may fail for want of precision "
+        "rather than for any property of the estimator. Rerun with JAX_ENABLE_X64=1."
+    )
+
+
 def solve_exact_perturbation(
     g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
     eta_hat: jnp.ndarray,
@@ -2234,12 +2477,23 @@ def solve_exact_perturbation(
     s_j: np.ndarray,
     delta_linear: np.ndarray,
     config: DiagnosticConfig,
+    *,
+    absolute_tolerance: float = 0.0,
 ) -> dict[str, Any]:
     """
     Solves g_tilde(eta_hat + delta) - g0 = s_j via continuation in lambda: 0 -> 1, warm-started
     from the linear solution, using a chord (fixed-Jacobian) Newton iteration built on the same
     B_hat factorization used everywhere else in the suite (never a re-differentiated Jacobian --
     that would make this check far more expensive than the rest of the suite combined).
+
+    TOLERANCE. A continuation step is accepted once ||residual|| < max(nonlinear_solver_tolerance
+    * ||s_j||, absolute_tolerance), i.e. at the relative tolerance unless that asks for less than
+    the floating-point floor under the residual (absolute_tolerance, normally
+    ResolveNoiseFloor.absolute_tolerance from measure_resolve_noise_floor; 0 means the relative
+    test alone). Everything else that is measured against the tolerance -- the divergence abort's
+    guard -- uses the same effective value, so a solve whose relative tolerance is above the floor
+    runs exactly as it would with absolute_tolerance=0. "noise_floor_accepted" records whether any
+    step of this solve was accepted only because of the floor.
 
     DIVERGENCE ABORT (config.nonlinear_solver_divergence_abort, on by default). A continuation
     step can only fail by exhausting nonlinear_solver_max_iterations, so without this a step that
@@ -2281,13 +2535,16 @@ def solve_exact_perturbation(
     # spuriously at small lambda, since the absolute floating-point noise floor in g_tilde's
     # output does not shrink proportionally to lambda.
     full_scale = max(float(np.linalg.norm(s_j)), 1e-12)
+    # The relative tolerance, raised where it would ask for a residual below the absolute floor.
+    # Exactly config.nonlinear_solver_tolerance whenever that floor is the smaller of the two.
+    tolerance = max(
+        config.nonlinear_solver_tolerance, float(absolute_tolerance) / full_scale
+    )
+    noise_floor_accepted = False
     abort_enabled = config.nonlinear_solver_divergence_abort
     blowup_factor = config.nonlinear_solver_divergence_blowup_factor
     stall_window = config.nonlinear_solver_divergence_stall_window
-    abort_guard = (
-        config.nonlinear_solver_divergence_guard_factor
-        * config.nonlinear_solver_tolerance
-    )
+    abort_guard = config.nonlinear_solver_divergence_guard_factor * tolerance
 
     for lam in lambdas:
         target = lam * s_j
@@ -2307,8 +2564,10 @@ def solve_exact_perturbation(
             residual_norm = float(np.linalg.norm(residual))
             final_residual_norm = residual_norm
             relative_norm = residual_norm / full_scale
-            if relative_norm < config.nonlinear_solver_tolerance:
+            if relative_norm < tolerance:
                 step_converged = True
+                if relative_norm >= config.nonlinear_solver_tolerance:
+                    noise_floor_accepted = True
                 break
             # Tested only AFTER the tolerance test, so a step that has just converged can never be
             # aborted, and final_residual_norm is already assigned either way.
@@ -2352,6 +2611,7 @@ def solve_exact_perturbation(
         "abort_reason": abort_reason,
         "branch_change_suspected": branch_change_suspected,
         "discrepancy_ratio": discrepancy_ratio,
+        "noise_floor_accepted": noise_floor_accepted,
     }
 
 
@@ -2421,6 +2681,7 @@ def solve_exact_perturbations_batched(
     config: DiagnosticConfig,
     *,
     batch_width: int,
+    absolute_tolerance: float = 0.0,
 ) -> list[dict[str, Any]]:
     """
     Lockstep driver for a wave of perturbation re-solves: solves solve_exact_perturbation's problem
@@ -2449,6 +2710,10 @@ def solve_exact_perturbations_batched(
     Iteration COUNTS can drift by one on a step whose accepting residual sits a hair under the
     tolerance line (measured 1,990 vs 1,988 over 50 solves); no metric reports them, but do not
     assert equality on num_iterations.
+
+    absolute_tolerance is solve_exact_perturbation's, applied per row in the same way: each row's
+    effective relative tolerance is max(nonlinear_solver_tolerance, absolute_tolerance / ||s_j||),
+    and its divergence guard scales with it.
 
     THE CONTINUATION LADDER ADVANCES PER ROW, not in lockstep across rows: a single batch routinely
     holds rows sitting at different lambdas, each multiplied by its own s_j to form its own target.
@@ -2494,6 +2759,12 @@ def solve_exact_perturbations_batched(
     # Same convention as the serial solver: scale by the FULL ||s_j||, never the lambda-scaled
     # target, so the relative residual does not blow up spuriously at small lambda.
     full_scale = np.maximum(np.linalg.norm(s_rows, axis=1), 1e-12)
+    # Per-row effective relative tolerance, as in the serial solver: the configured one, raised
+    # only where it would ask for a residual below the absolute floor.
+    tolerance = np.maximum(
+        config.nonlinear_solver_tolerance, float(absolute_tolerance) / full_scale
+    )
+    noise_floor_accepted = np.zeros(num_rows, dtype=bool)
 
     # Degenerate plans, kept faithful to the serial function rather than to this loop's structure:
     # with no continuation steps its `for lam in lambdas` never runs and every solve is trivially
@@ -2506,14 +2777,10 @@ def solve_exact_perturbations_batched(
     else:
         state = np.full(num_rows, _TRIAL_RUNNING, dtype=np.int8)
 
-    tolerance = config.nonlinear_solver_tolerance
     abort_enabled = config.nonlinear_solver_divergence_abort
     blowup_factor = config.nonlinear_solver_divergence_blowup_factor
     stall_window = config.nonlinear_solver_divergence_stall_window
-    abort_guard = (
-        config.nonlinear_solver_divergence_guard_factor
-        * config.nonlinear_solver_tolerance
-    )
+    abort_guard = config.nonlinear_solver_divergence_guard_factor * tolerance
 
     block = np.zeros((batch_width, dim), dtype=np.float64)
     while True:
@@ -2550,8 +2817,11 @@ def solve_exact_perturbations_batched(
         final_residual_norm[live] = residual_norm
         relative_norm = residual_norm / full_scale[live]
 
-        accepted = relative_norm < tolerance
+        accepted = relative_norm < tolerance[live]
         advanced = live[accepted]
+        noise_floor_accepted[
+            advanced[relative_norm[accepted] >= config.nonlinear_solver_tolerance]
+        ] = True
         # An accepted iteration ends the step BEFORE the chord update (the serial loop breaks), so
         # again d_cur must not move for these rows.
         lam_idx[advanced] += 1
@@ -2575,7 +2845,9 @@ def solve_exact_perturbations_batched(
 
         updating = np.ones(continuing.size, dtype=bool)
         if abort_enabled:
-            testable = ~improved & (best_relative_norm[continuing] > abort_guard)
+            testable = ~improved & (
+                best_relative_norm[continuing] > abort_guard[continuing]
+            )
             blowup = testable & (
                 continuing_relative > blowup_factor * best_relative_norm[continuing]
             )
@@ -2625,6 +2897,7 @@ def solve_exact_perturbations_batched(
                 "abort_reason": abort_reasons[row],
                 "branch_change_suspected": converged and discrepancy_ratio > 5.0,
                 "discrepancy_ratio": discrepancy_ratio,
+                "noise_floor_accepted": bool(noise_floor_accepted[row]),
             }
         )
     return results
@@ -2761,11 +3034,20 @@ def _resolve_accounting_metrics_and_warnings(
     num_converged: int,
     num_divergence_aborts: int,
     num_root_failures: int,
+    resolve_noise_floor: ResolveNoiseFloor | None = None,
+    num_noise_floor_accepted: int = 0,
 ) -> dict[str, Any]:
     """
     The honest-accounting half of the two cost optimizations, shared by both re-solve checks: what
     the run actually did, as metrics plus warnings, so a truncated or abort-shortened ensemble can
     never be mistaken for a complete one.
+
+    It also reports the floating-point floor the re-solves were held to (resolve_noise_floor, see
+    measure_resolve_noise_floor) and how many converged trials had a step accepted on that floor,
+    with its residual still above the relative tolerance -- not a count of root failures the floor
+    prevented, since without it such a step would have kept iterating and might yet have met the
+    relative tolerance -- with a warning when that floor was too large in SE terms to be absorbed
+    in full.
 
     num_trials is already the EXECUTED count in both callers (they measure the flag lists, not the
     plan), so root_failure_fraction and every Clopper-Pearson bound are computed on what was really
@@ -2792,11 +3074,16 @@ def _resolve_accounting_metrics_and_warnings(
             "iterations later is now counted as a root failure instead, which is the more "
             "accurate description of it but is not the number an unaborted run would report."
         )
+    resolve_noise_floor = resolve_noise_floor or no_resolve_noise_floor()
+    if resolve_noise_floor.capped:
+        warnings_list.append(_noise_floor_capped_warning(resolve_noise_floor))
     return {
         "num_planned_trials": num_planned_trials,
         "early_stopped": bool(early_stop_reason),
         "early_stop_reason": early_stop_reason,
         "num_divergence_aborted_trials": num_divergence_aborts,
+        "resolve_noise_floor": dataclasses.asdict(resolve_noise_floor),
+        "num_noise_floor_accepted_trials": num_noise_floor_accepted,
     }
 
 
@@ -2917,9 +3204,8 @@ def _mean_shift_se(
     The LOCATION statistic b_L = ||V_L^{-1/2} mean_j(z_j)|| of both re-solve checks: the average
     of _mean_shift_ensemble's rows, in the targets' joint (Mahalanobis) SE metric. NaN -- which
     _evaluate_mean_shift_gate reads as a gate that could not be evaluated, never as a pass --
-    when there are no rows, or when V_L cannot be inverted safely: a non-finite entry, or an
-    eigenvalue at or below rank_tolerance times the largest (the suite's own rank criterion; see
-    joint_mahalanobis_correction).
+    when there are no rows, or when V_L cannot be inverted safely (see _joint_se_gain, which does
+    the whitening).
 
     Whitened with V_L's actual eigenvalues, so that b_L does not depend on the units a target is
     reported in. matrix_inv_sqrt clips them at an absolute 1e-12, which understates b_L by
@@ -2928,19 +3214,12 @@ def _mean_shift_se(
     displacement of a whole SE read as 0.01 SE and passed the gate.
     """
     rows = np.asarray(mean_shift_rows, dtype=np.float64)
-    V_L = np.asarray(V_L, dtype=np.float64)
-    if rows.shape[0] == 0 or V_L.size == 0 or not np.all(np.isfinite(V_L)):
+    if rows.shape[0] == 0:
         return math.nan
     try:
-        eigvals, eigvecs = np.linalg.eigh(0.5 * (V_L + V_L.T))
+        return _joint_se_gain(V_L, rows.mean(axis=0), rank_tolerance)
     except np.linalg.LinAlgError:
         return math.nan
-    max_eig = float(eigvals[-1])
-    if not (max_eig > 0 and eigvals[0] > rank_tolerance * max_eig):
-        return math.nan
-    whitened_mean = (eigvecs / np.sqrt(eigvals)).T @ rows.mean(axis=0)
-    b_L = float(np.linalg.norm(whitened_mean))
-    return b_L if math.isfinite(b_L) else math.nan
 
 
 def _mean_shift_null_upper(
@@ -3852,6 +4131,8 @@ def check_exact_nonlinear_perturbations(
     target_labels: list[str],
     V_hat: np.ndarray,
     config: DiagnosticConfig,
+    *,
+    resolve_noise_floor: ResolveNoiseFloor | None = None,
 ) -> CheckResult:
     """
     Section 4/6: solves the exact nonlinear perturbation for each of num_exact_directions
@@ -3866,6 +4147,9 @@ def check_exact_nonlinear_perturbations(
     left to be inferred from the config. Individual solves may also end early via the divergence
     abort, which is counted as an ordinary root failure -- see solve_exact_perturbation.
 
+    resolve_noise_floor (normally measured once by run_diagnostic_suite) sets the absolute floor
+    under the re-solves' relative tolerance; None means the relative tolerance alone.
+
     This check re-solves SERIALLY and has no batched path, unlike check_multiplier_bootstrap. That
     is a cost decision, not an oversight: batching buys one XLA compile of the vmap'd g_tilde
     (measured 5-6 s, flat in width) which needs a few thousand live row-evaluations to repay, and
@@ -3877,6 +4161,8 @@ def check_exact_nonlinear_perturbations(
     all of it order-sensitive.
     """
     num_directions = config.num_exact_directions or config.num_directions
+    resolve_noise_floor = resolve_noise_floor or no_resolve_noise_floor()
+    num_noise_floor_accepted = 0
     base_delta, base_s = sample_perturbation_directions(
         per_subject_stacks,
         bread_factored,
@@ -3918,9 +4204,19 @@ def check_exact_nonlinear_perturbations(
             delta_lin = sign * base_delta[j]
             s_j = sign * base_s[j]
             solved = solve_exact_perturbation(
-                g_tilde, eta_hat, g0, bread_factored, s_j, delta_lin, config
+                g_tilde,
+                eta_hat,
+                g0,
+                bread_factored,
+                s_j,
+                delta_lin,
+                config,
+                absolute_tolerance=resolve_noise_floor.absolute_tolerance,
             )
             convergence_flags.append(solved["converged"])
+            num_noise_floor_accepted += int(
+                solved["converged"] and solved["noise_floor_accepted"]
+            )
             branch_change_flags.append(solved["branch_change_suspected"])
             nonfinite_flags.append(solved["nonfinite_encountered"])
             num_divergence_aborts += int(solved["aborted"])
@@ -3968,6 +4264,8 @@ def check_exact_nonlinear_perturbations(
         num_converged=num_converged,
         num_divergence_aborts=num_divergence_aborts,
         num_root_failures=num_root_failures,
+        resolve_noise_floor=resolve_noise_floor,
+        num_noise_floor_accepted=num_noise_floor_accepted,
     )
     V_L_lin = L @ np.asarray(V_hat) @ L.T
     # Health is judged on the OBSERVED failure fraction, not the Clopper-Pearson upper bound:
@@ -4472,6 +4770,8 @@ def check_multiplier_bootstrap(
     target_labels: list[str],
     V_hat: np.ndarray,
     config: DiagnosticConfig,
+    *,
+    resolve_noise_floor: ResolveNoiseFloor | None = None,
 ) -> CheckResult:
     """
     Solves the estimating equation under num_bootstrap_draws frozen-score multiplier
@@ -4507,8 +4807,17 @@ def check_multiplier_bootstrap(
     bootstrap_batch_width separate g_tilde calls per iteration with one vmap'd call. Each draw's
     trajectory is unchanged, so the ensemble and its status are the same; the arithmetic is not
     bitwise the same, and metrics["resolve_batch_width"] records which path ran.
+
+    resolve_noise_floor (normally measured once by run_diagnostic_suite) sets the absolute floor
+    under the re-solves' relative tolerance; None means the relative tolerance alone. A draw with
+    a small multiplier-weighted score is otherwise asked for a residual below float32's reach and
+    counted as a root failure, which at float32 is what pushed the failure fraction of whole
+    ensembles past bad_direction_probability_target (see
+    DiagnosticConfig.nonlinear_solver_noise_floor_factor).
     """
     num_draws = config.num_bootstrap_draws
+    resolve_noise_floor = resolve_noise_floor or no_resolve_noise_floor()
+    num_noise_floor_accepted = 0
     base_delta, base_s = sample_multiplier_perturbations(
         per_subject_stacks,
         bread_factored,
@@ -4597,6 +4906,7 @@ def check_multiplier_bootstrap(
                     delta_wave,
                     config,
                     batch_width=resolve_batch_width,
+                    absolute_tolerance=resolve_noise_floor.absolute_tolerance,
                 )
             except Exception:
                 logger.warning(
@@ -4620,6 +4930,7 @@ def check_multiplier_bootstrap(
                     s_wave[index],
                     delta_wave[index],
                     config,
+                    absolute_tolerance=resolve_noise_floor.absolute_tolerance,
                 )
                 for index in range(len(wave))
             ]
@@ -4629,6 +4940,7 @@ def check_multiplier_bootstrap(
             num_divergence_aborts += int(solved["aborted"])
             if not solved["converged"]:
                 continue
+            num_noise_floor_accepted += int(solved["noise_floor_accepted"])
             converged_pattern.append((sign, j))
             z_rows.append(L @ solved["delta_nl"])
             z_linear_rows.append(L @ (sign * base_delta[j]))
@@ -4667,6 +4979,8 @@ def check_multiplier_bootstrap(
         num_converged=num_converged,
         num_divergence_aborts=num_divergence_aborts,
         num_root_failures=num_root_failures,
+        resolve_noise_floor=resolve_noise_floor,
+        num_noise_floor_accepted=num_noise_floor_accepted,
     )
     if resolve_batch_width and num_batched_trials < num_trials:
         warnings_list.append(
@@ -6192,6 +6506,13 @@ def run_diagnostic_suite(
                 not math.isnan(headline)
                 and headline > config.bootstrap_screen_a_jl_threshold
             ) or local_result.status != CheckStatuses.PASSED
+        # Measured once, and only when a re-solve check will run (a handful of g_tilde
+        # evaluations), then shared: both checks re-solve the same equation around the same root.
+        resolve_noise_floor = None
+        if run_bootstrap or config.compute_exact_nonlinear_roots:
+            resolve_noise_floor = measure_resolve_noise_floor(
+                g_tilde, eta_hat, g0, B_hat_np, bread_factored, L, V_hat, config
+            )
         if run_bootstrap:
             check_results["multiplier_bootstrap"] = check_multiplier_bootstrap(
                 g_tilde,
@@ -6204,6 +6525,7 @@ def run_diagnostic_suite(
                 target_labels,
                 V_hat,
                 config,
+                resolve_noise_floor=resolve_noise_floor,
             )
 
         # local_nonlinearity and multiplier_bootstrap are two stages of ONE decision -- a
@@ -6249,6 +6571,7 @@ def run_diagnostic_suite(
                     target_labels,
                     V_hat,
                     config,
+                    resolve_noise_floor=resolve_noise_floor,
                 )
             )
             check_results["jacobian_drift"] = check_jacobian_drift(

@@ -472,6 +472,20 @@ against what actually ran, so they are *wider* than a full plan's, never narrowe
 skip more than 2 trials, so it is there for the guarantee and the honest counts, not for speed;
 set it to `"off"` if you would rather always execute the whole plan.
 
+**In float32 the residual tolerance has a floor, and the checks report it.** The tolerance is
+relative to the perturbation `s_j`, but rounding `eta_hat + d` to float32 leaves a residual that
+does not shrink with `s_j`, so a draw with a small `s_j` could stall there and count as a root
+failure although its iterate was as accurate as float32 allows. The suite measures that floor once
+per run (`measure_resolve_noise_floor`) and accepts a continuation step once its residual is
+within twice it. `resolve_noise_floor` in each re-solve check's metrics reports the floor, and
+`num_noise_floor_accepted_trials` counts the converged solves that had a step accepted on the floor
+rather than by the relative test -- not the root failures it prevented, since some of those steps
+might have met the relative test with more iterations. If the floor is worth more than
+`nonlinear_solver_noise_floor_max_se` (0.01) of a target's standard error, the acceptance is capped
+there and the check warns you to rerun with `JAX_ENABLE_X64=1`. In float64 the floor sits far
+below the relative tolerance and practically never binds. `nonlinear_solver_noise_floor_factor=0`
+restores the relative test alone.
+
 **`check_jacobian_drift`** samples the true Jacobian `D g_tilde` at a few points along a few
 perturbation paths and reports `rho_max = max_j rho_j` where
 `rho_j = ||B_hat^{-1}(D g_tilde(path point) - B_hat)||_op`. Status is `warning` if any

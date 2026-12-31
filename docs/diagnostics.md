@@ -294,7 +294,7 @@ remains fully visible via `root_failure_fraction` and the status logic below):
 
   The floors are calibrated against **Wald coverage**, the only consequence a displacement of the
   re-solved estimates has: `b_L` is a bias of the estimate in units of its own SE, so a
-  nominal-95% interval centred on it covers `Phi(1.96 - b_L) - Phi(-1.96 - b_L)` -- `0.949` at
+  nominal-95% interval centered on it covers `Phi(1.96 - b_L) - Phi(-1.96 - b_L)` -- `0.949` at
   `0.10`, `0.940` at `0.30`, `0.921` at `0.50` (reported per run as
   `mean_shift_worst_contrast_wald_coverage`, computed by `wald_coverage_at_bias`). Warning costs
   ~1 coverage point, failing ~3. Two tiers because location degrades gracefully, unlike spread:
@@ -357,7 +357,7 @@ remains fully visible via `root_failure_fraction` and the status logic below):
     shift.
   - `wald_width_by_target[label]`, the **tail-shape** reading (`_implied_wald_shape_coverage`):
     the coverage `+/-1.96` SE keeps over the re-solves once they are rescaled to the linearized
-    draws' standard deviation and the interval is centred on the midpoint of their 2.5%-97.5%
+    draws' standard deviation and the interval is centered on the midpoint of their 2.5%-97.5%
     range. It sees what the SE ratio cannot: a distribution that keeps its standard deviation
     while its tails grow. A distortion that keeps the standard deviation at 1 SE while moving mass
     from the shoulders out past `1.96` SE leaves the reported interval `89.5%` coverage with the
@@ -370,15 +370,15 @@ remains fully visible via `root_failure_fraction` and the status logic below):
     to the linearized draws' standard deviation -- where the interval sits and the shape of the
     tails counted together, the spread still left to the SE-ratio band. Each reading above
     isolates one cause, while the levels are about what the causes cost together: re-solves a
-    little off centre with tails a little heavy (`0.88 N(0, 0.8^2) + 0.06 N(+/-2, 0.4^2)` at unit
+    little off center with tails a little heavy (`0.88 N(0, 0.8^2) + 0.06 N(+/-2, 0.4^2)` at unit
     standard deviation, displaced `0.49` SE) read `92.9%` for location and `93.2%` for shape,
     each above the failing level, while the interval covers `91.5%` of them; this reading says
     `91.5%`. It equals the tail-location reading under any affine map and the tail-shape reading
     under any odd map, so it adds a finding only for a combination. It has no driver of its own,
     and is attributed target by target: where the tail-shape gate fires at the same tier on the
     same target, that target's shape accounts for it (a width finding); otherwise it is a location
-    finding (driver `wald_coverage`), since that target's shape alone is not short at that tier
-    and re-centring the interval addresses the rest. A shape finding on one target does not
+    finding (driver `wald_coverage`), since that target's shape alone is not short at that tier,
+    so what is left is where its interval sits. A shape finding on one target does not
     absorb another target's total shortfall.
 
   Each reading is decided by the handful of draws past the 2.5% and 97.5% points -- five on each
@@ -535,7 +535,7 @@ target's ratio exceeds the band's upper edge (the bootstrap distribution is wide
 sandwich claims -- the **anticonservative** direction), `mean_shift_se` exceeds its banded
 FAILING threshold `max(mean_shift_null_upper, config.mean_shift_tolerance_se)` (systematic
 curvature-induced displacement of the resampled roots, past the point where a Wald interval
-centred on the estimate keeps its nominal coverage), the tail-location bound
+centered on the estimate keeps its nominal coverage), the tail-location bound
 `wald_coverage_worst_upper` falls below `wald_coverage_fail_level` (the same displacement,
 measured in the tails, where the interval's coverage is decided), or the tail-shape bound
 `wald_width_worst_upper` does (tails too heavy for `+/-1.96` SE at the re-solves' own standard
@@ -550,7 +550,7 @@ to have passed (a below-band ratio elsewhere is still reported as a warning in t
 `warning` if any ratio falls below the band (sandwich SE overstated -- the **conservative**
 blow-up direction ADS-142 found to be the common failure mode) **or** a location gate reaches
 its warn tier -- `mean_shift_se` above its warn threshold or `wald_coverage_worst_upper` below
-`wald_coverage_warn_level` (the estimate is off centre by about a coverage point, while its SE
+`wald_coverage_warn_level` (the estimate is off center by about a coverage point, while its SE
 comparison passed), or a target's tail-total bound below it where that target's tail shape does
 not account for it -- **or** `wald_width_worst_upper` falls below that level (the interval a point or two too
 narrow for the re-solves' tails). `passed` otherwise.
@@ -983,18 +983,21 @@ operating characteristics the ADS-142 experiments measured for it (see the
   the tail-location or tail-total bound below its failing level (the tail-total one where the
   same target's tail shape does not account for it), or several -- while its SE comparison found nothing
   wrong with the variance. The Wald interval is not supported (so not a pass), but the variance was
-  not impeached (so not `invalid`). When the off-centre estimate is the run's only obstacle --
+  not impeached (so not `invalid`). When the shift is the run's only obstacle --
   the check confirmed the variance (`variance_confirmed`) and, with the location finding set
   aside, the verdict would be `certified` or `conservative` (which needs every gate of that check
   evaluable: set aside, a location failure on a check with an unevaluable tail gate leaves it
-  `indeterminate`) -- the remedy is named on the NEXT
-  STEP line: the ADR 0003 percentile refit bootstrap re-centres the interval without touching the
-  variance. Otherwise that line is withheld, since re-centring alone would not certify the run.
+  `indeterminate`) -- the NEXT STEP line says so: the variance was confirmed, and the Wald
+  interval should not be reported as a 95% interval. It names no remedy, because none is
+  validated: the ADR 0003 percentile refit bootstrap follows the re-solved estimates, so it moves
+  the same way as the shift, which lowers coverage further when the shift reflects a bias in the
+  estimate (see the ADR 0002 addendum). Otherwise that line is withheld, since the run has
+  another unresolved problem.
 - `conservative` -- clean except that a calibrated conservatism signal fired (bootstrap
   below-band, or the influence `n_eff` floor): direction trustworthy, width likely inflated.
   The ADR 0003 percentile refit bootstrap is the interval-level remedy. A bootstrap `warning`
   driven ONLY by location warnings (the mean-shift warn tier, the tail-location or tail-total
-  bound below its warn level) does not reach this rung: it says the interval is off centre, not that its
+  bound below its warn level) does not reach this rung: it says the interval is off center, not that its
   width is inflated, so it leaves the verdict `certified` and surfaces as a CAVEAT line instead.
   Neither does a tail-shape warning, which says the interval is too NARROW for the re-solves'
   tails -- the opposite of what this verdict reports; it gets its own CAVEAT line.

@@ -2941,7 +2941,7 @@ def test_mean_shift_warning_certifies_while_below_band_warning_stays_conservativ
     passed_local = _cr("local_nonlinearity", CheckStatuses.PASSED)
 
     # Mean-shift-only WARNING: the variance was verified, so the verdict is CERTIFIED on the
-    # bootstrap's own basis. The off-centre finding reaches the reader through the check row
+    # bootstrap's own basis. The off-center finding reaches the reader through the check row
     # and the caveat line, not by borrowing a verdict that says "width likely inflated".
     verdict, basis = d._derive_verdict(
         {
@@ -3043,7 +3043,7 @@ def test_wald_coverage_at_bias_matches_the_calibration_table():
 
 
 def test_mean_shift_caveat_is_suppressed_when_a_variance_gate_also_fired():
-    # The caveat block asserts "the reported VARIANCE was confirmed ... but the centre is off".
+    # The caveat block asserts "the reported VARIANCE was confirmed ... but the center is off".
     # When a spread gate fired too that sentence is false and the verdict is already INVALID on
     # the variance, so the block must not appear at all.
     def _report(drivers):
@@ -3222,7 +3222,7 @@ def test_mean_shift_caveat_names_the_right_comparison_per_check():
 # ---------------------------------------------------------------------------
 # 23. REGRESSION (PR #79, balanced review): four defects the first review round did not reach --
 #     suppression scoped to one check when two can disagree, a Mahalanobis norm presented as a
-#     scalar coverage, a mislabelled verdict basis, and an unreachable message branch.
+#     scalar coverage, a mislabeled verdict basis, and an unreachable message branch.
 # ---------------------------------------------------------------------------
 
 
@@ -3246,7 +3246,7 @@ def _report_with(check_results):
 def test_caveat_suppressed_when_the_OTHER_resolve_check_found_a_spread_problem():
     # With both expensive checks enabled they can disagree. Scoping the suppression test to the
     # candidate alone let a mean-shift-only exact check be quoted as "the VARIANCE was
-    # confirmed, just re-centre" while the bootstrap was simultaneously reporting an above-band
+    # confirmed" while the bootstrap was simultaneously reporting an above-band
     # SE ratio -- i.e. under an INVALID verdict saying the opposite.
     report = _report_with(
         {
@@ -3326,7 +3326,7 @@ def test_mean_shift_coverage_is_presented_as_a_worst_contrast_bound():
 
 def test_a_bootstrap_that_ran_and_passed_its_se_comparison_certifies_on_bootstrap_basis():
     # The basis was keyed on `status == PASSED`, so the one case the two-tier gate newly allows
-    # through -- a mean-shift-only WARNING -- was labelled certified by "screen", claiming the
+    # through -- a mean-shift-only WARNING -- was labeled certified by "screen", claiming the
     # bootstrap was never needed about a run where it ran and settled the variance.
     verdict, results = _verdict_for(
         _cr(
@@ -3454,7 +3454,7 @@ def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
     # with 3 of its 200 re-solves reported non-converged -- the float32 failure rate behind the
     # two-cohort walkthrough's NOT CERTIFIED. 1.5% against the 1% target makes the bootstrap
     # INDETERMINATE, and the summary used to print "the reported VARIANCE was confirmed ... a
-    # 95% Wald interval centred on this estimate is usable" directly under "NOT CERTIFIED --
+    # 95% Wald interval centered on this estimate is usable" directly under "NOT CERTIFIED --
     # DO NOT REPORT the adjusted sandwich variance as validated". (The tail-coverage gate is off
     # because it fails this fixture outright; that case is
     # test_a_location_failure_on_an_unhealthy_bootstrap_gets_no_next_step.)
@@ -3652,7 +3652,7 @@ def test_mean_shift_block_is_withheld_when_it_would_contradict_the_verdict(
             DiagnosticVerdicts.NOT_CERTIFIED,
             "NEXT STEP",
             "is not supported as-is",
-            id="fail tier, conservative once re-centred",
+            id="fail tier, conservative once the shift is set aside",
         ),
     ],
 )
@@ -3668,8 +3668,8 @@ def test_mean_shift_block_is_kept_where_it_agrees_with_the_verdict(
 
 def test_a_location_only_exact_check_leaves_the_missing_bootstrap_next_step_in_place():
     # The exact check failed only its mean shift, but the a_{j,l} screen also called for the
-    # bootstrap and it never ran. Re-centring alone would not certify this run, so the location
-    # block stands aside for the NEXT STEP that would: turning the bootstrap on.
+    # bootstrap and it never ran. The shift is not this run's only obstacle, so the location
+    # block stands aside for the NEXT STEP that names the real one: turning the bootstrap on.
     local = _cr(
         "local_nonlinearity",
         CheckStatuses.PASSED,
@@ -3690,7 +3690,7 @@ def test_a_location_only_exact_check_leaves_the_missing_bootstrap_next_step_in_p
     assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
     text = " ".join(d._verdict_next_step_lines(report))
     assert 'multiplier_bootstrap="auto"' in text
-    assert "re-centres" not in text
+    assert "the reported VARIANCE was confirmed" not in text
 
 
 def test_a_failing_tier_finding_is_quoted_ahead_of_a_larger_warn_tier_one():
@@ -3822,7 +3822,7 @@ def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks():
     assert report.verdict == DiagnosticVerdicts.NOT_CERTIFIED
     text = _next_step_text(report)
     assert text.startswith("NEXT STEP")
-    assert "is not supported as-is" in text and "tails sitting off centre" in text
+    assert "is not supported as-is" in text and "tails sitting off center" in text
     # Both checks failed at the same tier, so the one leaving the interval less coverage is
     # quoted.
     worst = min(r.metrics["wald_coverage_worst"] for r in (bootstrap, exact))
@@ -4165,7 +4165,7 @@ def test_a_location_failure_on_an_unhealthy_bootstrap_gets_no_next_step(monkeypa
     # The narrow bump fails the tail-coverage gate. With 3 of its 200 re-solves failing, the
     # FAILED from the converged subset stands (excluding the hard draws can only hide
     # distortion), but the solver is too unhealthy to have confirmed the variance -- so the run
-    # is NOT CERTIFIED with no "re-centre it" NEXT STEP, which would claim it had.
+    # is NOT CERTIFIED with no location NEXT STEP, which would claim it had.
     _fail_the_first_resolves(monkeypatch, 3)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
@@ -4446,7 +4446,7 @@ def test_the_bootstrap_fails_a_symmetric_tail_spill_its_other_gates_cannot_see()
     assert result.metrics["failure_drivers"] == ["wald_width"]
     assert result.metrics["variance_confirmed"] is False
     assert any("interval's WIDTH" in message for message in result.warnings)
-    # A width failure is INVALID, like an above-band SE ratio, and gets no re-centring advice.
+    # A width failure is INVALID, like an above-band SE ratio, and gets no location NEXT STEP.
     report = _report_with_verdict({"multiplier_bootstrap": result})
     assert report.verdict == DiagnosticVerdicts.INVALID
     assert d._verdict_next_step_lines(report) == []
@@ -4535,7 +4535,7 @@ def _width_warning_check(
 
 def test_a_width_warning_replaces_the_location_caveat():
     # A run with both a location and a width warning: the location caveat would say the
-    # variance was confirmed and only the centre was off, which the width warning contradicts.
+    # variance was confirmed and only the center was off, which the width warning contradicts.
     check = _width_warning_check(
         0.927, warning_drivers=("mean_shift", "wald_width"), shift=0.35
     )
@@ -4560,7 +4560,7 @@ def test_no_width_caveat_under_a_verdict_that_does_not_report():
 # ---------------------------------------------------------------------------
 # 28. REGRESSION (PR #79, Copilot re-review of a8e3927), five findings:
 #     (1) The location and shape readings each isolate one cause, while the levels are about
-#         what the causes cost together: re-solves a little off centre with tails a little
+#         what the causes cost together: re-solves a little off center with tails a little
 #         heavy read 92.9% and 93.2%, each above the 92.1% failure level, while the reported
 #         interval covers 91.5% of them. A tail-TOTAL reading now judges both together, and
 #         where the tail shape does not account for its firing it is a location finding.
@@ -4568,7 +4568,7 @@ def test_no_width_caveat_under_a_verdict_that_does_not_report():
 #     (3, 4) The mean shift's coverage figure holds only for a rigid shift of a normal
 #         distribution with the reported SE, which a quiet tail gate does not establish.
 #     (5) Setting a location failure aside read PASSED although the tail gates were unevaluable,
-#         so "re-centre it" printed on a run that would otherwise have been INDETERMINATE.
+#         so the fail-tier NEXT STEP printed on a run the ladder holds at INDETERMINATE.
 # ---------------------------------------------------------------------------
 
 
@@ -4612,7 +4612,7 @@ def test_the_total_reading_matches_each_reading_where_its_cause_acts_alone():
     assert d._implied_wald_total_coverage(linear, affine, 1.0) == pytest.approx(
         d.wald_coverage_at_bias(0.4 / 0.9), abs=1e-12
     )
-    # A centred odd distortion: the tail-shape reading.
+    # A centered odd distortion: the tail-shape reading.
     step = np.where(
         np.abs(linear) < 1.62, linear / 3, linear / 3 + 2.6 * np.sign(linear)
     )
@@ -4846,7 +4846,7 @@ def test_setting_a_location_failure_aside_keeps_an_unevaluable_tail_gate_indeter
         return _report_with_verdict({"multiplier_bootstrap": check})
 
     # e.g. tail_coverage_resamples=1: no tail bound, yet a healthy SE comparison. Without the
-    # mean-shift failure the ladder would read INDETERMINATE, so re-centring is no remedy.
+    # mean-shift failure the ladder would read INDETERMINATE, so the NEXT STEP must not print.
     unevaluable = report_with(False)
     assert unevaluable.verdict == DiagnosticVerdicts.NOT_CERTIFIED
     assert (
@@ -4943,7 +4943,7 @@ def _location_rows(gate):
     return [
         row
         for row in d._wald_coverage_criteria(gate)
-        if "sits off centre enough to cost" in row.description
+        if "sits off center enough to cost" in row.description
     ]
 
 
@@ -5083,3 +5083,78 @@ def test_a_failure_measured_on_one_target_still_fails_beside_an_unread_one():
     assert not gate["wald_coverage_gate_evaluable"]
     assert d._tail_targets_unjudged(gate, "wald_coverage") == ["theta_1"]
     assert [row.ok for row in _location_rows(gate)] == [False, False]
+
+
+# ---------------------------------------------------------------------------
+# 31. REGRESSION (PR #79, Copilot re-review of 4a2b33d): the location findings named ADR 0003's
+#     percentile refit bootstrap as the remedy, saying it re-centered the interval. ADR 0003
+#     validated it on a different problem (a noisy SE, not a biased estimate), and under the
+#     premise the location gates use to quote coverage it moves the interval the same way as
+#     the shift, lowering coverage further. The printed text now names no remedy.
+# ---------------------------------------------------------------------------
+
+
+def test_the_percentile_interval_moves_with_a_rigid_shift_and_covers_less():
+    # The premise behind every coverage figure the location gates quote: the re-solves'
+    # displacement D stands in for the estimate's error. Under a rigid shift of delta SE the
+    # Wald interval covers wald_coverage_at_bias(delta), while the percentile interval
+    # [theta_hat + q_lo(D), theta_hat + q_hi(D)] follows the re-solves and covers
+    # wald_coverage_at_bias(2 * delta): it doubles the displacement instead of undoing it.
+    rng = np.random.default_rng(0)
+    for delta in (0.30, 0.50):
+        displacement = rng.standard_normal(2_000_000) + delta
+        q_lo, q_hi = np.quantile(displacement, [0.025, 0.975])
+        wald = np.mean(np.abs(displacement) <= 1.959964)
+        percentile = np.mean((displacement >= -q_hi) & (displacement <= -q_lo))
+        assert wald == pytest.approx(d.wald_coverage_at_bias(delta), abs=2e-3)
+        assert percentile == pytest.approx(d.wald_coverage_at_bias(2 * delta), abs=2e-3)
+        assert percentile < wald
+
+
+def test_the_failing_tier_next_step_names_no_remedy():
+    text = _next_step_text(_report_with_verdict({"multiplier_bootstrap": _fail_tier()}))
+    assert text.startswith("NEXT STEP")
+    assert "Do not report it as a 95% interval" in text
+    assert (
+        "no interval in this package is validated to correct for such a shift" in text
+    )
+    assert "The percentile refit bootstrap (docs/adr/0003) does not" in text
+    assert "re-center" not in text
+    assert "remedy" not in text.lower()
+
+
+def test_the_warn_tier_caveat_names_no_remedy():
+    text = _next_step_text(_report_with_verdict({"multiplier_bootstrap": _warn_tier()}))
+    assert text.startswith("CAVEAT") and "is usable" in text
+    assert "percentile" not in text
+    assert "re-center" not in text
+
+
+def test_the_location_findings_say_no_correction_is_validated():
+    quiet = {"theta_0": 0.95}
+    location = _gate({"theta_0": 0.90}, {"theta_0": 0.91}, quiet, quiet)
+    total = _gate(
+        quiet,
+        quiet,
+        quiet,
+        quiet,
+        total={"theta_0": 0.90},
+        total_upper={"theta_0": 0.91},
+    )
+    messages = [
+        d._mean_shift_message(0.6, 0.5, "failure", 0.5),
+        *d._wald_coverage_messages(location, "failure"),
+        *d._wald_coverage_messages(total, "failure"),
+    ]
+    assert len(messages) == 3
+    for message in messages:
+        assert "no interval in this package is validated to correct for it" in (
+            message.lower()
+        )
+        assert "re-center" not in message
+
+
+def test_the_verdict_key_names_no_remedy_for_a_location_finding():
+    cause = d._VERDICT_KEY_CAUSES[DiagnosticVerdicts.NOT_CERTIFIED]
+    assert "re-center" not in cause
+    assert "no interval in this package is validated to correct for it" in cause

@@ -794,8 +794,8 @@ at `0.50`.
 - `mean_shift_warn_tolerance_se = 0.30` (~1 coverage point) -> `warning`
 - `mean_shift_tolerance_se = 0.50` (~3 coverage points) -> `failed` (was `0.10`)
 
-Re-aggregating the stored bootstrap-validation reports shows the raised floor costs nothing in
-separation (values predate the complete-pairs fix, so the censored cells' are inflated):
+Re-aggregating the stored bootstrap-validation reports shows what the raised floors keep and
+what they give up (values predate the complete-pairs fix, so the censored cells' are inflated):
 
 | cell | n | mean shift med / p90 | >0.10 | >0.30 | >0.50 | known truth |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -807,9 +807,14 @@ separation (values predate the complete-pairs fix, so the censored cells' are in
 | U5@25 | 42 | 1.235 / 2.845 | 100% | 100% | 100% | **anticonservative** |
 | mixed-effects | 4994 | 0.080 / 0.171 | 39% | 0.2% | 0% | calibrated |
 
-`0.10` and `0.30` are indistinguishable on every calibration cell -- 0% on both clean ones,
-94-100% on every distorted one, 100% on the program's only anticonservative cell -- while
-`0.30` drops the healthy-design false-alarm rate from 39% to 0.2%.
+Only the `0.50` floor fails a run; `0.30` adds a caveat. Against the old `0.10` floor, the
+failing floor still fails every run of the program's only anticonservative cell and none of
+either clean cell's, while the healthy design's false alarms fall from 39% to 0%. What it gives
+up is the conservative cells: `A_medium` falls from 94% to 6%, `B_influence@25` from 100% to
+70%, and `A_hard` from 100% to 80%. That costs no coverage, since a conservative interval is
+too wide rather than too narrow, but it is a real loss of separation -- `A_medium` already falls
+to 44% at `0.30` -- and no cell tests an anticonservative design whose shift falls between
+`0.10` and `0.50` (see the caveats below).
 
 **Two tiers, because location degrades gracefully.** Unlike a spread gate, where the reported
 variance is either right or wrong, a 0.3 SE displacement leaves a usable interval and 0.5 SE
@@ -825,14 +830,15 @@ record `failure_drivers` / `warning_drivers`, and `_derive_verdict` reads them:
 - `warning` with only location drivers -> stays `certified`. It must not borrow
   `conservative`, whose meaning is "width likely inflated". A below-band ratio alongside it
   still wins.
-- Both tiers print a CAVEAT/NEXT STEP block naming the displacement, the expected coverage, and
-  the remedy (ADR 0003's percentile refit bootstrap re-centres the interval without touching
-  the variance). It is suppressed when a spread gate also fired, since its "the variance was
+- Both tiers print a CAVEAT/NEXT STEP block naming the displacement and the expected coverage.
+  It names no remedy, since none is validated (see "No validated remedy for a location
+  finding" below). It is suppressed when a spread gate also fired, since its "the variance was
   confirmed" premise would then be false -- and, for the same reason, when the quoted check's SE
   comparison never concluded (an unhealthy solver or an unevaluable band records no driver, so
   each check now also records `variance_confirmed`). What it says about the interval must also
   agree with the verdict: the warn-tier CAVEAT ("usable") prints only under `certified` or
-  `conservative`, and the fail-tier NEXT STEP ("re-centre it") only under `not_certified` when
+  `conservative`, and the fail-tier NEXT STEP ("not supported as-is") only under `not_certified`
+  when
   setting the location-only failures aside would certify. Before this, a bootstrap with 3 of 200
   re-solves failed (the float32 rate in the two-cohort example) and a 0.40 SE shift printed "the
   reported VARIANCE was confirmed ... is usable" directly under NOT CERTIFIED.
@@ -938,7 +944,7 @@ the verdict layer, had no gate that could.
 
 Both re-solve checks now also record `wald_width_by_target`, a tail-SHAPE reading
 (`_implied_wald_shape_coverage`). On the same quantile matching, the re-solves are rescaled to
-the linearized draws' standard deviation and the interval is centred on the midpoint of their
+the linearized draws' standard deviation and the interval is centered on the midpoint of their
 2.5%-97.5% range; the reading is the coverage +/-1.96 SE keeps there. It is exactly 95% under any
 affine map -- a shift, a change of spread, or both -- which leaves a change of spread to the
 SE-ratio band, whose simulated null band absorbs a standard deviation's sampling noise, and a
@@ -949,7 +955,7 @@ reading's two levels. A firing is a WIDTH finding, `wald_width`: a failure is IN
 above-band SE ratio, and a warning leaves the verdict CERTIFIED with a CAVEAT line of its own.
 
 A first version read the reported interval's own coverage, spread included, and attributed a
-shortfall to location or width by whether centring the interval on the re-solves would restore
+shortfall to location or width by whether centering the interval on the re-solves would restore
 it. Validation sank it. On the two-cohort design (889 runs at n = 250, 500, 1,000 and 5,000) it
 would have moved 67 verdicts, 43 of them to INVALID, and 64 of those 67 runs' intervals covered.
 Most were runs whose re-solves came out about 12% wider than the linearized draws, an SE ratio
@@ -988,20 +994,20 @@ the share of ensembles at the warn tier only, then at the fail tier:
 | Copilot's tail bends (92.9%) | 200 | 0 | 100/0 -> 100/0 | 0/0 -> 0/0 | 100/0 -> 100/0 |
 | Copilot's tail bends | 200 | 0.2 | 64/16 -> 22/0 | 6/0 -> 0/0 | 78/5 -> 18/0 |
 | Copilot's tail bends | 30 | 0 | 93/0 -> 48/0 | 0/0 -> 0/0 | 78/0 -> 14/0 |
-| centred quadratic `x + 0.3(x^2 - 1)` (93.9%) | 200 | 0 | 91/0 -> 30/0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
+| centered quadratic `x + 0.3(x^2 - 1)` (93.9%) | 200 | 0 | 91/0 -> 30/0 | 0/0 -> 0/0 | 0/0 -> 0/0 |
 | Copilot's step at unit SD (89.5%) | 200 | 0 | 0/0 -> 0/0 | 0/100 -> 13/86 | 0/100 -> 13/86 |
 | Copilot's step at unit SD | 200 | 0.2 | 4/0 -> 0/0 | 1/99 -> 12/88 | 1/99 -> 12/88 |
 | Copilot's step at unit SD | 30 | 0 | 0/0 -> 0/0 | 14/61 -> 4/0 | 14/61 -> 4/0 |
 | Copilot's step at unit SD | 30 | 0.2 | 2/0 -> 0/0 | 16/70 -> 14/4 | 18/68 -> 15/4 |
 | Laplace at unit SD (93.7%) | 200 | 0 | 0/0 -> 0/0 | 64/2 -> 23/0 | 64/2 -> 23/0 |
 | Laplace at unit SD | 30 | 0 | 0/0 -> 0/0 | 34/35 -> 24/0 | 34/35 -> 24/0 |
-| Copilot's off-centre heavier tails (91.5%) | 200 | 0 | 100/0 -> 100/0 | 100/0 -> 88/0 | 0/100 -> 4/96 |
-| Copilot's off-centre heavier tails | 200 | 0.2 | 56/29 -> 26/0 | 54/12 -> 16/0 | 22/78 -> 75/16 |
-| Copilot's off-centre heavier tails | 30 | 0 | 92/8 -> 100/0 | 57/7 -> 0/0 | 10/90 -> 56/44 |
+| Copilot's off-center heavier tails (91.5%) | 200 | 0 | 100/0 -> 100/0 | 100/0 -> 88/0 | 0/100 -> 4/96 |
+| Copilot's off-center heavier tails | 200 | 0.2 | 56/29 -> 26/0 | 54/12 -> 16/0 | 22/78 -> 75/16 |
+| Copilot's off-center heavier tails | 30 | 0 | 92/8 -> 100/0 | 57/7 -> 0/0 | 10/90 -> 56/44 |
 
 At the bootstrap's 200 draws the bounds keep the large distortions in this table: the step at
 unit standard deviation (flagged on 99-100% of ensembles), a rigid shift of 0.7 SE, the tail bends
-without noise. They give up borderline cases -- the Laplace shape and the centred quadratic sit
+without noise. They give up borderline cases -- the Laplace shape and the centered quadratic sit
 within a point of the warn level -- and most of the tail bends once the re-solves scatter. At the
 exact check's 30 draws the shape gate barely fires even on the step, which 30 draws cannot tell
 from chance. Under noise alone the bounds reached the warn tier on at most 2% of ensembles and
@@ -1011,7 +1017,7 @@ judge, and at 200 draws that band reaches 1.14.
 
 **Location and shape together, and three smaller gaps.** Copilot's review of the bound found that
 the two tail readings, each isolating one cause, can both stay above the failing level while the
-causes together do not. Re-solves a little off centre with tails a little heavy --
+causes together do not. Re-solves a little off center with tails a little heavy --
 `0.88 N(0, 0.8^2) + 0.06 N(+/-2, 0.4^2)` rescaled to unit standard deviation and displaced 0.49
 SE -- read 92.9% for location and 93.2% for shape, so each only warned and the run stayed
 CERTIFIED with two caveats, while the reported interval covers 91.5% of them, below the 92.1%
@@ -1039,7 +1045,7 @@ only when every target with a reading has a bound, and still fails or warns on t
 mean shift's coverage figure, in its finding and in the CAVEAT line, was offered as the worst
 contrast's coverage and every target's floor, which holds only for a rigid shift of a normal
 distribution with the reported SE -- and a quiet tail gate, judged at its upper bound, does not
-establish that: both now state the assumption. And the failing tier's "re-centre it" NEXT STEP,
+establish that: both now state the assumption. And the failing tier's NEXT STEP,
 which asks what the verdict would be with the location failures set aside, read a set-aside check
 as PASSED whenever its SE comparison had confirmed the variance, even with a tail gate that could
 not be evaluated (as with `tail_coverage_resamples=1`), which the ladder holds at INDETERMINATE.
@@ -1080,10 +1086,38 @@ Counts at warn are of the warn tier only. On the two-cohort design the adjusted 
 so neither has undercoverage for the gates to find, and they find none: the six tail-total
 warnings, like the other gates' warnings, add a CAVEAT line without moving a verdict.
 
+**No validated remedy for a location finding.** Copilot's review of the completeness rule asked
+whether presenting re-centering as a sufficient remedy overstated the evidence. It did. Both
+tiers of the CAVEAT/NEXT STEP block, and the location findings' own messages, named ADR 0003's
+percentile refit bootstrap as the remedy, saying it re-centered the interval without changing
+the variance. ADR 0003 validated that interval on clipped-policy designs where, by its own
+decomposition, the Wald shortfall is a noisy SE and "not bias". And under the premise these
+gates use to quote coverage -- that the re-solves' displacement `D = theta* - theta_hat` is
+distributed like the estimate's error `theta_hat - theta_0` -- a shift calls for moving the
+interval against it, while the percentile interval `[theta_hat + q_lo(D), theta_hat + q_hi(D)]`
+follows the re-solves and so moves with it. On that premise, each interval covers:
+
+| displacement | Wald interval | percentile interval | basic interval |
+| --- | --- | --- | --- |
+| rigid shift, 0.30 SE (warning floor) | 94.0% | 90.8% | 95.0% |
+| rigid shift, 0.50 SE (failing floor) | 92.1% | 83.0% | 95.0% |
+| narrow-bump fixture (mean shift 0.37 SE) | 91.5% | 81.1% | 95.0% |
+
+The basic interval `[theta_hat - q_hi(D), theta_hat - q_lo(D)]` covers exactly 95% on that
+premise, by construction, but ADR 0003 found that it reflects the skew the wrong way for clipped
+policies, where the premise fails. So no interval in the package is validated for an estimate
+the location gates find biased, and the printed text no longer names one: the failing tier's
+NEXT STEP says not to report the Wald interval as a 95% interval and that the percentile
+interval is no correction, the warning tier's CAVEAT states the expected coverage and stops, and
+the findings say that no validated correction exists. A BCa interval, which ADR 0003 lists as
+untested, is the natural candidate to study. The tail-shape caveat still points to the
+percentile interval: for a symmetric tail distortion, the kind that gate isolates, the
+percentile and basic intervals coincide.
+
 **Caveats.** The floors' recalibration rests on one design at n=100 plus the stored ADS-142
 cells, whose values predate the complete-pairs fix, and the only cell with known undercoverage,
 U5@25, sits entirely above 0.50 SE: beyond the mixed-effects design itself, nothing tests the
-floors where they bite. That the bootstrap's centre displacement equals the estimator's true bias
+floors where they bite. That the bootstrap's center displacement equals the estimator's true bias
 is confirmed here (0.08 measured vs 0.12 actual) but not in general. The tail gates rest on
 the same premise, that the re-solves' distribution is the estimator's, and
 their levels carry the floors' coverage scale (about one point to warn, three to fail), which is a
@@ -1096,7 +1130,8 @@ reading's routing -- a location finding unless the tail-shape gate fires at the 
 the same target --
 attributes a combined shortfall to where the interval sits; near a level, where the shape's bound
 sits just above it and the total's just below, a shortfall that is mostly shape can be reported
-as a location one, which changes the advice (re-centre) but not whether the run is reported.
+as a location one, which changes the verdict's wording (NOT CERTIFIED rather than INVALID at
+the failing tier) and the caveat, but not whether the run is flagged.
 A location-only
 bootstrap *failure* on the mean shift alone is still not reachable with the bump-map fixture
 family -- a bounded even bump big enough to displace the mean by 0.5 SE inflates the SD ~30% on

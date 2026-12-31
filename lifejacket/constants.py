@@ -78,8 +78,11 @@ class DiagnosticVerdicts:
     - CONSERVATIVE: report it, with the caveat that the variance may be inflated
       -- the
       calibrated conservatism signals fired (bootstrap SEs below their null band, and/or
-      influence concentration under its floor). Direction trustworthy, power wasted; the
-      ADR 0003 percentile refit bootstrap is the interval-level remedy.
+      influence concentration under its floor). Direction trustworthy, power wasted. The
+      ADR 0003 percentile refit bootstrap is the suggested way to get a narrower interval,
+      with two limits (docs/diagnostics.md): it was never tested on a design whose variance
+      the sandwich overstates, and a bias too small for the location checks to flag shifts
+      it away from the true value.
     - NOT_CERTIFIED: do not report it as validated. Something is unresolved -- re-solve
       fragility, a censored ensemble, an unevaluable gate, or the screen called for the
       bootstrap and it was not run. Empirically, every genuinely miscalibrated design in the

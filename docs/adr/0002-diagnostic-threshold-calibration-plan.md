@@ -1110,12 +1110,25 @@ the location gates find biased, and the printed text no longer names one: the fa
 NEXT STEP says not to report the Wald interval as a 95% interval and that the percentile
 interval is no correction, the warning tier's CAVEAT states the expected coverage and stops, and
 the findings say that no validated correction exists. A BCa interval, which ADR 0003 lists as
-untested, is the natural candidate to study. The tail-shape caveat still points to the
-percentile interval when neither re-solve check also found a location shift: for a symmetric
-tail distortion, the kind that gate isolates, the percentile and basic intervals coincide. A
-further review found it pointing there beside a location warning too, whose own caveat a width
-finding withholds; it now says instead that no interval in the package is validated for the
-two together.
+untested, is the natural candidate to study.
+
+The tail-shape caveat named the percentile interval too, on the grounds that for a symmetric
+tail distortion the percentile and basic intervals coincide. That needs a zero shift, which a
+quiet location check does not establish. Copilot's example is the unit-SD mixture above,
+shifted 0.29 SE: the location gates stay quiet (mean shift 0.29 SE, tail-location reading
+94.2%), the shape and total gates warn (93.2% and 92.6%, the total counted as width), and on
+the premise above each interval covers:
+
+| shift of the mixture | Wald interval | percentile interval |
+| --- | --- | --- |
+| 0 SE | 93.2% | 95.0% |
+| 0.10 SE | 93.2% | 94.6% |
+| 0.20 SE | 92.9% | 93.6% |
+| 0.29 SE | 92.6% | 92.2% |
+
+So the tail-shape caveat names no remedy either. When a location warning accompanies it, whose
+own caveat a width finding withholds, it also says that the re-solved estimates were found off
+center.
 
 **Caveats.** The floors' recalibration rests on one design at n=100 plus the stored ADS-142
 cells, whose values predate the complete-pairs fix, and the only cell with known undercoverage,

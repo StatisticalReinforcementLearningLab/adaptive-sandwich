@@ -1230,13 +1230,15 @@ def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
     Unlike the location caveat this one claims nothing about the SE comparison, so it needs no
     agreement test beyond the verdict.
 
-    It points to the percentile refit bootstrap only when neither re-solve check also found a
-    location shift. For a symmetric tail distortion, the kind the tail-shape gate isolates, the
-    percentile interval matches the basic one, which is exact under the premise these checks
-    use to quote coverage. Beside a shift it follows the re-solved estimates and moves the same
-    way as the shift, which can lower coverage further, and the location caveat that would
-    have said so is withheld here (a width finding is not a location-only one). So the caveat
-    then says that no interval in this package is validated for the two together.
+    It names no remedy. For a symmetric tail distortion with no shift at all, the percentile
+    refit bootstrap's interval matches the basic one, which is exact under the premise these
+    checks use to quote coverage. But it follows the re-solved estimates, so any shift moves it
+    the same way, and a quiet location check does not establish that there is none: the unit-SD
+    mixture of the tail tests, shifted 0.29 SE, leaves the location gates quiet and the shape
+    and total gates warning, and on that premise the percentile interval covers 92.2% against
+    the Wald interval's 92.6%. When a location finding does accompany the width warning, its
+    own caveat is withheld here (a width finding is not a location-only one), so this caveat
+    says so.
     """
     if report.verdict not in (
         DiagnosticVerdicts.CERTIFIED,
@@ -1274,22 +1276,23 @@ def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
         )
         if result is not None
     )
-    remedy = (
-        "A re-solve check also found the re-solved estimates off center, and no interval in "
-        "this package is validated to correct for the two together: the percentile refit "
-        "bootstrap's interval follows the re-solved estimates, so it moves the same way as "
-        "their shift, which can lower coverage further."
+    shift_found = (
+        " A re-solve check also found the re-solved estimates off center."
         if location_found
-        else "The percentile refit bootstrap's interval follows the refit estimates' own "
-        "percentiles rather than +/-1.96 SE: re-run with percentile_bootstrap_draws set (see "
-        "docs/adr/0003) and report percentile_bootstrap_ci."
+        else ""
+    )
+    remedy = (
+        f"{shift_found} No interval in this package is validated to correct for this: the "
+        "percentile refit bootstrap's interval follows the re-solved estimates, so any shift "
+        "in them, even one too small for the location checks to flag, moves it the same way "
+        "and can lower coverage further."
     )
     text = (
         f"CAVEAT: {name} found the re-solved estimates' tails heavier than their standard "
         "deviation implies: matched quantile by quantile against the linearized draws, at "
         f"their spread and centered on them, a 95% Wald interval on {target} would cover about "
         f"{coverage_value:.1%} of them (threshold {level:.1%}). This is about the interval's "
-        f"width, which a comparison of standard deviations alone can pass. {remedy}"
+        f"width, which a comparison of standard deviations alone can pass.{remedy}"
     )
     return textwrap.wrap(
         text,

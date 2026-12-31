@@ -1003,9 +1003,10 @@ operating characteristics the ADS-142 experiments measured for it (see the
   width is inflated, so it leaves the verdict `certified` and surfaces as a CAVEAT line instead.
   Neither does a tail-shape warning, which says the interval is too NARROW for the re-solves'
   tails -- the opposite of what this verdict reports; it gets its own CAVEAT line. That line
-  points to the percentile refit bootstrap only when neither re-solve check also found a
-  location shift; beside one, it says that no interval in the package is validated for the
-  two together, since the percentile interval moves the same way as the shift.
+  names no remedy: the percentile refit bootstrap's interval matches heavy tails only when the
+  re-solved estimates are not also shifted, and a quiet location check does not rule out a
+  shift below its threshold (the ADR 0002 addendum has an example). When a location finding
+  does accompany it, whose own caveat a width finding withholds, the line says so.
   Because that line calls the interval "usable", it is printed only under a verdict that says to
   report (`certified` or `conservative`): a warn-tier location finding on a run held back by
   anything else gets no CAVEAT line, only its own rows in the check table.

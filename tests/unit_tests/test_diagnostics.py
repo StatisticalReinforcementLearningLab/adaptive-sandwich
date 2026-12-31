@@ -4545,10 +4545,11 @@ def test_a_width_warning_replaces_the_location_caveat():
     assert "VARIANCE was confirmed" not in text
     assert "heavier than their standard deviation implies" in text
     assert "cover about 92.7% of them" in text
-    # With the location caveat withheld, the width caveat must not send the reader to the
-    # percentile interval, which moves the same way as the shift (section 32).
+    # With the location caveat withheld, the width caveat says the estimates were found off
+    # center, and names no remedy (sections 32 and 33).
     assert "percentile_bootstrap_ci" not in text
-    assert "validated to correct for the two together" in text
+    assert "A re-solve check also found the re-solved estimates off center" in text
+    assert "No interval in this package is validated to correct for this" in text
 
 
 def test_no_width_caveat_under_a_verdict_that_does_not_report():
@@ -5168,21 +5169,22 @@ def test_the_verdict_key_names_no_remedy_for_a_location_finding():
 # 32. REGRESSION (PR #79, Copilot re-review of 82d4a05): with a location warning beside a
 #     tail-shape warning, the location caveat is withheld (a width finding is not a
 #     location-only one), and the width caveat still told the reader to report the percentile
-#     interval, which moves the same way as the shift. It now points there only when neither
-#     re-solve check found a location shift.
+#     interval, which moves the same way as the shift. Section 33 goes further: the caveat now
+#     names no remedy at all, and says when a location shift accompanies it.
 # ---------------------------------------------------------------------------
 
 
-def test_a_width_caveat_alone_still_points_to_the_percentile_interval():
+def test_a_width_caveat_alone_names_no_remedy():
     report = _report_with_verdict({"multiplier_bootstrap": _width_warning_check(0.93)})
     assert report.verdict == DiagnosticVerdicts.CERTIFIED
     text = _next_step_text(report)
     assert "heavier than their standard deviation implies" in text
-    assert "report percentile_bootstrap_ci" in text
-    assert "validated to correct for the two together" not in text
+    assert "percentile_bootstrap_ci" not in text
+    assert "No interval in this package is validated to correct for this" in text
+    assert "A re-solve check also found" not in text
 
 
-def test_a_location_warning_in_the_other_check_also_withholds_the_percentile_pointer():
+def test_a_location_warning_in_the_other_check_is_named_in_the_width_caveat():
     report = _report_with_verdict(
         {
             "multiplier_bootstrap": _width_warning_check(0.93),
@@ -5194,4 +5196,64 @@ def test_a_location_warning_in_the_other_check_also_withholds_the_percentile_poi
     assert "heavier than their standard deviation implies" in text
     assert "VARIANCE was confirmed" not in text
     assert "percentile_bootstrap_ci" not in text
-    assert "validated to correct for the two together" in text
+    assert "A re-solve check also found the re-solved estimates off center" in text
+
+
+# ---------------------------------------------------------------------------
+# 33. REGRESSION (PR #79, Copilot re-review of 02c2484): a quiet location check does not
+#     establish a zero shift, so even alone the width caveat's pointer to the percentile
+#     interval could make coverage worse. The unit-SD mixture shifted 0.29 SE leaves the
+#     location gates quiet and the shape and total gates warning, and on the premise the gates
+#     quote coverage on, the percentile interval covers less than the Wald one. The caveat now
+#     names no remedy.
+# ---------------------------------------------------------------------------
+
+
+def test_a_sub_threshold_shift_beside_heavy_tails_makes_the_percentile_interval_worse():
+    n = 200_000
+    linear = scipy.stats.norm.ppf((np.arange(n) + 0.5) / n)
+    resolved = _combined_distortion_map(shift=0.29)(linear)
+    warn, fail = d._wald_coverage_levels(d.DiagnosticConfig())
+    location = d._implied_wald_coverage(linear, resolved, 1.0)
+    shape = d._implied_wald_shape_coverage(linear, resolved, 1.0)
+    total = d._implied_wald_total_coverage(linear, resolved, 1.0)
+    # The location gates stay quiet: the mean shift is under its 0.30 SE warning floor and
+    # the tail-location reading is above its warning level.
+    assert float(np.mean(resolved)) == pytest.approx(0.29, abs=1e-3)
+    assert location == pytest.approx(0.9423, abs=1e-3)
+    assert location > warn
+    # The shape and total gates warn, the total counted as width because the shape fires at
+    # the same tier on the same target.
+    assert fail < shape < warn
+    assert fail < total < warn
+    findings = d._tail_gate_findings(
+        _gate(
+            {"theta_0": location},
+            {"theta_0": location},
+            {"theta_0": shape},
+            {"theta_0": shape},
+            total={"theta_0": total},
+            total_upper={"theta_0": total},
+        )
+    )
+    assert findings["width_warned"]
+    assert not findings["location_warned"]
+    # On that premise -- the re-solves' displacement stands in for the estimate's error --
+    # the percentile interval covers less than the Wald interval.
+    q_lo, q_hi = np.quantile(resolved, [0.025, 0.975])
+    wald = float(np.mean(np.abs(resolved) <= 1.959964))
+    percentile = float(np.mean((resolved >= -q_hi) & (resolved <= -q_lo)))
+    assert wald == pytest.approx(0.9264, abs=1e-3)
+    assert percentile == pytest.approx(0.9218, abs=1e-3)
+    assert percentile < wald
+
+
+def test_the_width_caveat_for_that_case_names_no_remedy():
+    check = _width_warning_check(0.9322, location=0.9423, shift=0.29)
+    report = _report_with_verdict({"multiplier_bootstrap": check})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    text = _next_step_text(report)
+    assert "cover about 93.2% of them" in text
+    assert "percentile_bootstrap_ci" not in text
+    assert "even one too small for the location checks to flag" in text
+    assert "A re-solve check also found" not in text

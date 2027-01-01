@@ -77,7 +77,8 @@ class DiagnosticVerdicts:
       quiet enough that the calibrated a_{j,l} screen never called for it ("screen").
     - CONSERVATIVE: report it, with the caveat that the variance may be inflated
       -- the
-      calibrated conservatism signals fired (bootstrap SEs below their null band, and/or
+      calibrated conservatism signals fired (bootstrap SEs confidently below the reported
+      ones by more than the conservative limit, and/or
       influence concentration under its floor). Direction trustworthy, power wasted. The
       ADR 0003 percentile refit bootstrap is the suggested way to get a narrower interval,
       with two limits (docs/diagnostics.md): it was never tested on a design whose variance

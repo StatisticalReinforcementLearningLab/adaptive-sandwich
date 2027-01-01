@@ -126,6 +126,20 @@ def test_RL_diagnostics_multiplier_bootstrap_smoke(run_local_pipeline, tmp_path)
     # statuses and the band/ratio metrics are populated for downstream aggregation.
     assert boot.status in ("passed", "warning", "failed", "indeterminate")
     assert len(boot.metrics["se_ratio_null_band"]) == 2
+    # The ratio the SE comparison is judged on, with its bounds, for every target.
+    for key in (
+        "se_ratio_corrected_by_target",
+        "se_ratio_corrected_lower_by_target",
+        "se_ratio_corrected_upper_by_target",
+        "se_ratio_draw_noise_by_target",
+    ):
+        assert set(boot.metrics[key]) == set(report.target_labels)
+    assert (
+        boot.metrics["se_ratio_conservative_limit"]
+        < 1.0
+        < boot.metrics["se_ratio_warn_limit"]
+        < boot.metrics["se_ratio_fail_limit"]
+    )
 
 
 def test_RL_percentile_bootstrap_smoke(run_local_pipeline):  # pylint: disable=redefined-outer-name

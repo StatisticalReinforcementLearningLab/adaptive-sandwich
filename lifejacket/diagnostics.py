@@ -4198,8 +4198,12 @@ def _linearized_draw_se(
     disagrees with its own inputs moves the gate's ratio by exactly that disagreement.
     """
     stacks = np.asarray(per_subject_stacks, dtype=np.float64)
-    influence = solve_with_bread(bread_factored, stacks.T).T / num_subjects
-    return np.sqrt(np.sum((influence @ np.asarray(L, dtype=np.float64).T) ** 2, axis=0))
+    # l B^{-1} g_i = g_i . (B^{-T} l): one transposed solve per contrast and a projection of the
+    # stacks, as check_influence_concentration does, rather than a solve per subject.
+    weights = solve_with_bread_transpose(
+        bread_factored, np.atleast_2d(np.asarray(L, dtype=np.float64)).T
+    )
+    return np.sqrt(np.sum((stacks @ weights) ** 2, axis=0)) / num_subjects
 
 
 def _se_ratio_readings(
@@ -4822,11 +4826,14 @@ def check_exact_nonlinear_perturbations(
     se_ratio_above = se_ratio_gate["se_ratio_failed"]
     se_ratio_warned = se_ratio_gate["se_ratio_warned"]
     se_ratio_below = se_ratio_gate["se_ratio_conservative"]
-    se_ratio_ok = (
-        (not se_ratio_warned and not se_ratio_below)
-        if se_ratio_gate_evaluable
-        else None
-    )
+    # A finding on any judged target is a measured one, whether or not a sibling target could
+    # be judged; only a quiet gate needs every target judged before it may read as within
+    # tolerance.
+    se_ratio_ok: bool | None
+    if se_ratio_warned or se_ratio_below:
+        se_ratio_ok = False
+    else:
+        se_ratio_ok = True if se_ratio_gate_evaluable else None
 
     mean_shift_null_upper = _mean_shift_null_upper(
         null_bands,

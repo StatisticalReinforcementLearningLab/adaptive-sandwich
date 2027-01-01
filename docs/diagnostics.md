@@ -315,8 +315,9 @@ remains fully visible via `root_failure_fraction` and the status logic below):
   section 3b, which this check shares with the bootstrap, with its bounds
   (`se_ratio_corrected_lower_by_target`, `se_ratio_corrected_upper_by_target`), limits and
   findings (`se_ratio_warned`, `se_ratio_failed`, `se_ratio_conservative`).
-  `se_ratios_within_tolerance` records that gate's outcome: `True` when every target was judged
-  and none fired, `False` when one did, `None` when the gate could not be evaluated.
+  `se_ratios_within_tolerance` records that gate's outcome: `False` when any target fired,
+  whether or not another could be judged; `True` when every target was judged and none fired;
+  `None` when none fired and some target could not be judged.
 - `mean_shift_se`: `||V_L^{-1/2} @ mean_j(L @ delta_j^{NL})||` (via `_mean_shift_se`) -- the
   standardized nonlinear mean shift. `V_L` is whitened with its actual eigenvalues, so the
   statistic does not depend on the units a target is reported in. (It used to be whitened with

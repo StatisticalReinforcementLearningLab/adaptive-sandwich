@@ -2084,6 +2084,39 @@ def test_exact_check_is_indeterminate_when_the_se_ratio_gate_cannot_be_evaluated
     assert any("could not be evaluated" in w for w in result.warnings)
 
 
+def test_exact_check_reports_a_finding_on_a_live_target_beside_a_dead_one():
+    # A target with no SE cannot be judged, which blocks a pass. It must not turn a measured
+    # finding on its sibling into "unknown": the check fails, and se_ratios_within_tolerance
+    # says False, not None.
+    stacks, B, V_hat = _one_dead_target_inputs()
+    w = math.sqrt(float(V_hat[0, 0])) / 1.5
+
+    def g_tilde(eta):
+        return jnp.stack([w * jnp.arcsinh(eta[0] / w), eta[1]])
+
+    result = d.check_exact_nonlinear_perturbations(
+        g_tilde,
+        jnp.zeros(2),
+        np.zeros(2),
+        B,
+        d.factor_bread(B),
+        stacks,
+        stacks.shape[0],
+        np.eye(2),
+        ["live", "dead"],
+        V_hat,
+        d.DiagnosticConfig(
+            num_exact_directions=60, nonlinear_solver_max_iterations=200
+        ),
+    )
+    assert result.status == CheckStatuses.FAILED
+    assert result.metrics["se_ratio_unjudged_targets"] == ["dead"]
+    assert result.metrics["se_ratio_gate_evaluable"] is False
+    assert result.metrics["se_ratio_failed"] is True
+    assert result.metrics["se_ratio_highest_target"] == "live"
+    assert result.metrics["se_ratios_within_tolerance"] is False
+
+
 # ---------------------------------------------------------------------------
 # 21. check_jacobian_drift's memory bound. Its num_directions * len(drift_path_samples) reverse-
 #     mode Jacobians of the whole stacked system are the most backward-pass-expensive thing in

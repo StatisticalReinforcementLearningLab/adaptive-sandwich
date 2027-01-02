@@ -731,10 +731,10 @@ def test_run_diagnostic_suite_is_reproducible_for_a_fixed_seed():
 
 
 # ---------------------------------------------------------------------------
-# 8. Frozen-score multiplier bootstrap (check_multiplier_bootstrap) and the simulated
-#    finite-draw null bands it shares with check_exact_nonlinear_perturbations. Each test uses
-#    a map whose perturbed roots have a closed form, so the expected verdict is derivable, not
-#    tuned.
+# 8. Frozen-score multiplier bootstrap (check_multiplier_bootstrap) and the SE-ratio gate it
+#    shares with check_exact_nonlinear_perturbations. Each test uses a map whose perturbed
+#    roots have a closed form, so the expected verdict is derivable, not tuned. The gate's own
+#    properties and its rates over many seeds are in test_se_ratio_gate.py.
 # ---------------------------------------------------------------------------
 
 
@@ -766,12 +766,23 @@ def test_multiplier_bootstrap_passes_on_affine_map():
     )
     assert result.status == CheckStatuses.PASSED
     ratio = result.metrics["se_ratio_by_target"]["theta_0"]
-    # For an affine map the bootstrap re-solve IS the linear solve, so the only deviation from
-    # 1.0 is the finite-draw noise the null band exists to absorb.
+    # For an affine map the bootstrap re-solve IS the linear solve, so the uncorrected ratio's
+    # only deviation from 1.0 is the sampling error of the draws -- which is the factor the
+    # gate divides out, leaving exactly 1 with bounds of no width.
     assert 0.8 < ratio < 1.2
     assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
+    assert result.metrics["se_ratio_draw_noise_by_target"]["theta_0"] == pytest.approx(
+        ratio, abs=1e-6
+    )
+    for key in (
+        "se_ratio_corrected_by_target",
+        "se_ratio_corrected_lower_by_target",
+        "se_ratio_corrected_upper_by_target",
+    ):
+        assert result.metrics[key]["theta_0"] == pytest.approx(1.0, abs=1e-6)
+    # The range an exactly linear run's uncorrected ratio falls in is still reported.
     band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert band_lo <= ratio <= band_hi
+    assert band_lo < 1.0 < band_hi
 
 
 def test_multiplier_bootstrap_fails_when_roots_inflate_relative_to_linearization():
@@ -783,7 +794,7 @@ def test_multiplier_bootstrap_fails_when_roots_inflate_relative_to_linearization
     sd_s = math.sqrt(float((stacks.T @ stacks)[0, 0]) / n / n)
     w = (
         sd_s / 0.8
-    )  # s/(b*w) has sd ~0.8 -> sinh inflates the SD by ~1.4x, far past the band
+    )  # s/(b*w) has sd ~0.8 -> sinh inflates the SD by ~1.4x, far past the fail limit
 
     def g_tilde(eta):
         return jnp.asarray(B) @ (w * jnp.arcsinh(eta / w))
@@ -805,6 +816,11 @@ def test_multiplier_bootstrap_fails_when_roots_inflate_relative_to_linearization
     )
     assert result.status == CheckStatuses.FAILED
     assert result.metrics["se_ratio_by_target"]["theta_0"] > 1.2
+    assert "se_ratio_above" in result.metrics["failure_drivers"]
+    assert (
+        result.metrics["se_ratio_corrected_lower_by_target"]["theta_0"]
+        > result.metrics["se_ratio_fail_limit"]
+    )
 
 
 def test_multiplier_bootstrap_warns_when_sandwich_se_is_overstated():
@@ -825,6 +841,13 @@ def test_multiplier_bootstrap_warns_when_sandwich_se_is_overstated():
     )
     assert result.status == CheckStatuses.WARNING
     assert result.metrics["se_ratio_by_target"]["theta_0"] < 0.7
+    # Exactly the factor V_hat was inflated by, in SE terms: the linearized draws' known
+    # standard deviation comes from the stacks and the bread, not from V_hat.
+    assert result.metrics["se_ratio_corrected_by_target"]["theta_0"] == pytest.approx(
+        0.5, abs=1e-6
+    )
+    assert result.metrics["warning_drivers"] == ["se_ratio_below"]
+    assert result.metrics["failure_drivers"] == []
 
 
 def test_multiplier_bootstrap_fails_when_resolve_fragility_is_confirmed():
@@ -867,8 +890,8 @@ def test_multiplier_bootstrap_fails_when_resolve_fragility_is_confirmed():
 def test_exact_check_passes_on_affine_map_with_few_directions():
     # Regression test for the former fixed [0.95, 1.05] se_ratios band, which failed with
     # certainty at practical direction counts (100% of 6,648 ADS-142 replicates, affine cells
-    # included) because it ignored the finite-J noise of the ensemble covariance. Under the
-    # simulated null band, a genuinely affine map must PASS even at J=8.
+    # included) because it ignored the finite-J noise of the ensemble covariance. With that
+    # noise divided out of the ratio, a genuinely affine map must PASS even at J=8.
     rng = np.random.default_rng(11)
     d_total, n = 2, 60
     B = np.eye(d_total)
@@ -937,7 +960,7 @@ def test_exact_check_excludes_nonconverged_solves_and_confirms_fragility():
 
 # ---------------------------------------------------------------------------
 # 8b. check_exact_nonlinear_perturbations' FAILURE directions. The branch's headline rewrite
-#     (fixed [0.95, 1.05] band -> simulated finite-draw null band) had coverage only for PASSED
+#     (fixed [0.95, 1.05] band -> a gate that allows for finite-draw noise) had coverage only for PASSED
 #     and INDETERMINATE, so every gate that can actually fail -- and the precedence rule that
 #     keeps a failure standing under an unhealthy solver -- was untested on the very check
 #     docs/adr/0002 uses as the answer key for calibrating the others.
@@ -965,11 +988,11 @@ def _run_scalar_exact_check(g_tilde, stacks, B, V_hat, config):
     )
 
 
-def test_exact_check_fails_when_se_ratios_exceed_the_null_band():
+def test_exact_check_fails_when_the_se_ratio_is_above_its_fail_limit():
     # Same inflating map as the bootstrap's anticonservative test: g(eta) = b*w*asinh(eta/w) has
     # bread b at the root but exact roots w*sinh(s/(b*w)) that grow faster than the linearization
     # predicts, so the ensemble covariance is wider than V_L. w is set so s/(b*w) has sd ~1.5,
-    # which puts the SE ratio far above the simulated band rather than just past its edge.
+    # which puts the SE ratio far above the fail limit rather than just past it.
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     n = stacks.shape[0]
     sd_s = math.sqrt(float((stacks.T @ stacks)[0, 0]) / n / n)
@@ -984,7 +1007,7 @@ def test_exact_check_fails_when_se_ratios_exceed_the_null_band():
         B,
         V_hat,
         # asinh is ODD, so the paired mean shift is exactly zero and that gate cannot fire here.
-        # The quantile gate is opened up so the se_ratios band is the only live gate left.
+        # The quantile gate is opened up so the SE-ratio gate is the only live gate left.
         d.DiagnosticConfig(
             num_exact_directions=15,
             nonlinear_solver_max_iterations=200,
@@ -993,17 +1016,23 @@ def test_exact_check_fails_when_se_ratios_exceed_the_null_band():
     )
     assert result.status == CheckStatuses.FAILED
     assert result.metrics["se_ratios_within_tolerance"] is False
-    assert max(result.metrics["se_ratios"]) > result.metrics["se_ratio_null_band"][1]
+    assert result.metrics["se_ratio_failed"] is True
+    assert "se_ratio_above" in result.metrics["failure_drivers"]
+    assert (
+        result.metrics["se_ratio_corrected_lower_by_target"]["theta_0"]
+        > result.metrics["se_ratio_fail_limit"]
+    )
     assert result.metrics["mean_shift_se"] < result.metrics["mean_shift_threshold"]
     # No solver debris: every direction converged, so the verdict is not a censoring artifact.
     assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
 
 
-def test_exact_check_fails_when_se_ratios_fall_below_the_null_band():
+def test_exact_check_fails_when_the_se_ratio_is_below_its_conservative_limit():
     # Affine map with a V_hat inflated 4x above the truth: the exact roots ARE the linear ones,
     # so the ensemble is 2x narrower than the claimed target covariance. Unlike the bootstrap
-    # check (which calls the conservative direction a WARNING), the exact check treats a
-    # below-band ratio on a HEALTHY solver as a failure -- there is no censoring to blame it on.
+    # check (which calls the conservative direction a WARNING), the exact check treats a ratio
+    # below the conservative limit on a HEALTHY solver as a failure -- there is no censoring to
+    # blame it on.
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     result = _run_scalar_exact_check(
         _affine_map(B),
@@ -1013,6 +1042,11 @@ def test_exact_check_fails_when_se_ratios_fall_below_the_null_band():
         d.DiagnosticConfig(num_exact_directions=15),
     )
     assert result.status == CheckStatuses.FAILED
+    assert result.metrics["se_ratio_conservative"] is True
+    assert result.metrics["failure_drivers"] == ["se_ratio_below"]
+    assert result.metrics["se_ratio_corrected_by_target"]["theta_0"] == pytest.approx(
+        0.5, abs=1e-6
+    )
     assert min(result.metrics["se_ratios"]) < result.metrics["se_ratio_null_band"][0]
     assert result.metrics["root_failure_fraction"] == 0.0
 
@@ -1033,7 +1067,7 @@ def _bounded_even_bump_map(w, curvature):
     return g_tilde
 
 
-def test_exact_check_fails_on_curvature_induced_mean_shift():
+def test_exact_check_fails_on_curvature_induced_mean_shift(monkeypatch):
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
 
@@ -1041,6 +1075,11 @@ def test_exact_check_fails_on_curvature_induced_mean_shift():
     # displacement at which a Wald interval drops to ~92% coverage). 0.35 -- what this fixture
     # used while a single uncalibrated 0.10 floor governed both tiers -- now lands at ~0.15 SE,
     # which is a passing run by design: see DiagnosticConfig.mean_shift_tolerance_se.
+    #
+    # The SE-ratio gate is switched off: this bump also spreads the re-solves 1.28 times as far
+    # as their linear predictions, a variance failure of its own
+    # (test_multiplier_bootstrap_fails_on_curvature_induced_mean_shift).
+    _without_the_se_ratio_gate(monkeypatch)
     result = _run_scalar_exact_check(
         _bounded_even_bump_map(w, 1.10),
         stacks,
@@ -1069,10 +1108,6 @@ def test_exact_check_fails_on_curvature_induced_mean_shift():
     assert "mean_shift" in result.metrics["failure_drivers"]
     assert set(result.metrics["failure_drivers"]) <= d._LOCATION_DRIVERS
     assert d._is_location_only(result)
-    # The SE-ratio gate is NOT what failed here: the ratio sits inside its own null band.
-    band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert band_lo < min(result.metrics["se_ratios"])
-    assert max(result.metrics["se_ratios"]) < band_hi
     assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
 
 
@@ -1128,7 +1163,8 @@ def test_exact_check_failed_verdict_stands_when_the_solver_is_unhealthy():
     assert result.status == CheckStatuses.FAILED
     assert result.metrics["root_failure_fraction"] > 0.03
     assert 0 < result.metrics["num_converged_trials"] < result.metrics["num_trials"]
-    assert max(result.metrics["se_ratios"]) > result.metrics["se_ratio_null_band"][1]
+    assert "se_ratio_above" in result.metrics["failure_drivers"]
+    assert result.metrics["se_ratio_highest_target"] == "theta_0"
     assert any("optimistically selected" in w for w in result.warnings)
     # Merely unhealthy: the rate criterion stays [indeterminate]-severity, not [fail].
     (rate_criterion,) = [c for c in result.criteria if "failure rate" in c.description]
@@ -1541,15 +1577,20 @@ def test_multiplier_bootstrap_fails_on_curvature_induced_mean_shift():
     # produced this verdict.
     assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
     assert "solver_fragility" not in result.metrics["failure_drivers"]
-    # Unlike the exact check's version of this test, the SE ratio does NOT stay inside its band
-    # here, and no curvature of this fixture family makes it: the bootstrap's per-target band is
-    # ~[0.86, 1.14] at 100 paired draws, while a bounded even bump big enough to displace the
-    # mean by the failing 0.5 SE inflates the SD by ~30% on the way (measured across widths
-    # 0.3-1.1 SE and both band widths at 25-100 draws). That is a property of smooth monotone
-    # maps, not a gap in the gate -- a location-ONLY bootstrap FAILURE is tested against
-    # _derive_verdict directly instead, in the verdict-routing tests.
-    band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert not band_lo < result.metrics["se_ratio_by_target"]["theta_0"] < band_hi
+    # The SE ratio fails here as well, and no curvature of this fixture family avoids it: a
+    # bounded even bump big enough to displace the mean by the failing 0.5 SE inflates the SD by
+    # ~30% on the way (1.28 times at this curvature, by quadrature; measured across widths
+    # 0.3-1.1 SE). That is a property of smooth monotone maps, not a gap in the gate -- a
+    # location-ONLY bootstrap FAILURE is tested against _derive_verdict directly instead, in the
+    # verdict-routing tests.
+    assert "se_ratio_above" in result.metrics["failure_drivers"]
+    assert result.metrics["se_ratio_corrected_by_target"]["theta_0"] == pytest.approx(
+        1.28, abs=0.05
+    )
+    assert (
+        result.metrics["se_ratio_corrected_lower_by_target"]["theta_0"]
+        > result.metrics["se_ratio_fail_limit"]
+    )
 
 
 def test_multiplier_bootstrap_fails_on_confirmed_fragility_of_a_censored_ensemble():
@@ -1942,7 +1983,7 @@ def test_bread_stability_rank_gate_is_judged_on_the_supplied_contrast():
 
 # ---------------------------------------------------------------------------
 # 20. REGRESSION: an unevaluable distortion gate is never a pass. One non-identified target used
-#     to disable the SE band for EVERY target (an all-or-nothing np.all(isfinite(ratios))), so a
+#     to disable the SE comparison for EVERY target (an all-or-nothing np.all(isfinite(ratios))), so a
 #     healthy target's SE went uncompared and the check still reported PASSED.
 # ---------------------------------------------------------------------------
 
@@ -1981,14 +2022,18 @@ def test_multiplier_bootstrap_is_indeterminate_when_a_target_cannot_be_compared(
     assert result.status == CheckStatuses.INDETERMINATE
     assert result.metrics["se_ratio_band_unevaluable_targets"] == ["dead"]
     assert any("no identified target variance" in w for w in result.warnings)
-    # The healthy target WAS compared and sits inside its band; the verdict is INDETERMINATE
+    assert result.metrics["se_ratio_unjudged_targets"] == ["dead"]
+    assert result.metrics["se_ratio_gate_evaluable"] is False
+    # The healthy target WAS compared and reads exactly 1; the verdict is INDETERMINATE
     # because of the target that could not be compared at all, not because of this one.
-    band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert band_lo < result.metrics["se_ratio_by_target"]["live"] < band_hi
+    assert result.metrics["se_ratio_corrected_by_target"]["live"] == pytest.approx(
+        1.0, abs=1e-6
+    )
+    assert math.isnan(result.metrics["se_ratio_corrected_by_target"]["dead"])
 
 
 def test_multiplier_bootstrap_still_fails_on_a_healthy_target_beside_a_dead_one():
-    # The hole the all-or-nothing gate left open: an above-band ratio on the identified target
+    # The hole the all-or-nothing gate left open: a failing ratio on the identified target
     # must produce FAILED even though a sibling target has no SE to compare against.
     stacks, B, V_hat = _one_dead_target_inputs()
     w = math.sqrt(float(V_hat[0, 0])) / 1.5
@@ -2005,17 +2050,18 @@ def test_multiplier_bootstrap_still_fails_on_a_healthy_target_beside_a_dead_one(
     )
     assert result.status == CheckStatuses.FAILED
     assert result.metrics["se_ratio_band_unevaluable_targets"] == ["dead"]
+    assert result.metrics["se_ratio_highest_target"] == "live"
     assert (
-        result.metrics["se_ratio_by_target"]["live"]
-        > result.metrics["se_ratio_null_band"][1]
+        result.metrics["se_ratio_corrected_lower_by_target"]["live"]
+        > result.metrics["se_ratio_fail_limit"]
     )
     assert any("anticonservative" in w for w in result.warnings)
 
 
 def test_exact_check_is_indeterminate_when_the_se_ratio_gate_cannot_be_evaluated():
     # A singular target covariance makes the generalized eigenproblem unsolvable (scipy's eigh
-    # needs a positive-definite B), so no se_ratios exist to compare against the null band.
-    # Nothing was measured, so nothing passed.
+    # needs a positive-definite B), so no joint se_ratios exist, and the dead target has no SE
+    # for the per-target comparison either. Not everything was measured, so nothing passed.
     stacks, B, V_hat = _one_dead_target_inputs()
     result = d.check_exact_nonlinear_perturbations(
         _affine_map(B),
@@ -2032,9 +2078,43 @@ def test_exact_check_is_indeterminate_when_the_se_ratio_gate_cannot_be_evaluated
     )
     assert result.status == CheckStatuses.INDETERMINATE
     assert result.metrics["se_ratios_within_tolerance"] is None
+    assert result.metrics["se_ratio_unjudged_targets"] == ["dead"]
     assert all(math.isnan(ratio) for ratio in result.metrics["se_ratios"])
     assert result.metrics["root_failure_fraction"] == 0.0
     assert any("could not be evaluated" in w for w in result.warnings)
+
+
+def test_exact_check_reports_a_finding_on_a_live_target_beside_a_dead_one():
+    # A target with no SE cannot be judged, which blocks a pass. It must not turn a measured
+    # finding on its sibling into "unknown": the check fails, and se_ratios_within_tolerance
+    # says False, not None.
+    stacks, B, V_hat = _one_dead_target_inputs()
+    w = math.sqrt(float(V_hat[0, 0])) / 1.5
+
+    def g_tilde(eta):
+        return jnp.stack([w * jnp.arcsinh(eta[0] / w), eta[1]])
+
+    result = d.check_exact_nonlinear_perturbations(
+        g_tilde,
+        jnp.zeros(2),
+        np.zeros(2),
+        B,
+        d.factor_bread(B),
+        stacks,
+        stacks.shape[0],
+        np.eye(2),
+        ["live", "dead"],
+        V_hat,
+        d.DiagnosticConfig(
+            num_exact_directions=60, nonlinear_solver_max_iterations=200
+        ),
+    )
+    assert result.status == CheckStatuses.FAILED
+    assert result.metrics["se_ratio_unjudged_targets"] == ["dead"]
+    assert result.metrics["se_ratio_gate_evaluable"] is False
+    assert result.metrics["se_ratio_failed"] is True
+    assert result.metrics["se_ratio_highest_target"] == "live"
+    assert result.metrics["se_ratios_within_tolerance"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -2201,7 +2281,7 @@ def test_derive_verdict_precedence_ladder():
     )
     assert verdict == DiagnosticVerdicts.UNCERTIFIABLE
 
-    # Calibrated conservatism signals -> conservative (bootstrap below-band WARNING here;
+    # Calibrated conservatism signals -> conservative (bootstrap low-side SE-ratio WARNING here;
     # influence WARNING is the other path).
     verdict, _ = d._derive_verdict(
         {
@@ -2805,6 +2885,21 @@ def _without_the_tail_coverage_gate(monkeypatch):
     monkeypatch.setattr(d, "_wald_coverage_levels", lambda config: (0.0, 0.0))
 
 
+def _without_the_se_ratio_gate(monkeypatch):
+    """
+    Switch off the SE-ratio gate, for tests of the LOCATION gates alone. A map that displaces
+    the re-solved roots also changes their spread, for the reason given in
+    _without_the_tail_coverage_gate: the displacement builds up over a stretch of the map, and
+    the roots are pulled apart across it. By quadrature, the narrow bump's re-solves have 1.07
+    times the standard deviation of their linear predictions and the 1-SE bump's (curvature
+    1.10) 1.28 times -- past the gate's warning limit (1.044) and its failing one (1.116). The
+    simulated range the ratio used to be judged against was too wide to see the first and saw
+    the second on some draws only; test_se_ratio_gate.py's
+    test_the_se_ratio_gate_reads_the_spread_of_a_displacing_map covers what is read now.
+    """
+    monkeypatch.setattr(d, "_se_ratio_limits", lambda config: (0.0, math.inf, math.inf))
+
+
 def _tail_bends_map(w, depth):
     """
     g(eta) = eta - depth*w*[exp(-(eta/w - 2)^2/0.72) + exp(-(eta/w + 2)^2/0.72)]: two bends about
@@ -2837,8 +2932,10 @@ def test_exact_check_warns_rather_than_fails_on_a_moderate_mean_shift(monkeypatc
     # hid that the gate failed every such run as a variance finding: both tails move ~0.55 SE
     # together, far past the 0.10 tolerance, while their width barely changes. That same tail
     # displacement fails the tail-coverage gate, which is switched off here so the mean-shift
-    # tiers are what is tested.
+    # tiers are what is tested. So is the SE-ratio gate, which reads the narrow bump's 7% of
+    # extra spread as a warn-tier width finding wherever it has the draws to bound it.
     _without_the_tail_coverage_gate(monkeypatch)
+    _without_the_se_ratio_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     result = _run_scalar_exact_check(
@@ -2870,10 +2967,11 @@ def test_exact_check_warns_rather_than_fails_on_a_moderate_mean_shift(monkeypatc
 
 
 def test_multiplier_bootstrap_warns_on_a_location_only_mean_shift(monkeypatch):
-    # The narrow bump keeps the SE ratio inside its band, so with the tail-coverage gate off
-    # the mean shift is the only thing the bootstrap has to say -- a WARNING, and one that must
-    # NOT read as the calibrated "variance inflated" CONSERVATIVE signal.
+    # With the tail-coverage and SE-ratio gates off, the narrow bump's mean shift is the only
+    # thing the bootstrap has to say -- a WARNING, and one that must NOT read as the calibrated
+    # "variance inflated" CONSERVATIVE signal.
     _without_the_tail_coverage_gate(monkeypatch)
+    _without_the_se_ratio_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     result = _run_scalar_bootstrap(
@@ -2887,8 +2985,6 @@ def test_multiplier_bootstrap_warns_on_a_location_only_mean_shift(monkeypatch):
     )
     assert result.status == CheckStatuses.WARNING
     assert result.metrics["warning_drivers"] == ["mean_shift"]
-    band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert band_lo < result.metrics["se_ratio_by_target"]["theta_0"] < band_hi
     assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
 
 
@@ -2936,7 +3032,7 @@ def test_location_only_failure_is_not_certified_rather_than_invalid():
     assert verdict == DiagnosticVerdicts.INVALID
 
 
-def test_mean_shift_warning_certifies_while_below_band_warning_stays_conservative():
+def test_mean_shift_warning_certifies_while_a_conservative_se_ratio_stays_conservative():
     config = d.DiagnosticConfig()
     passed_local = _cr("local_nonlinearity", CheckStatuses.PASSED)
 
@@ -2962,7 +3058,7 @@ def test_mean_shift_warning_certifies_while_below_band_warning_stays_conservativ
     # is exactly what that basis asserts. "screen" would claim it was never needed.
     assert basis == VerdictBases.BOOTSTRAP
 
-    # Below-band WARNING: unchanged, still the calibrated CONSERVATIVE signal.
+    # Low-side SE-ratio WARNING: unchanged, still the calibrated CONSERVATIVE signal.
     verdict, _ = d._derive_verdict(
         {
             "local_nonlinearity": passed_local,
@@ -3108,7 +3204,7 @@ def _resolve_check(
     name, status, drivers, warning_drivers=(), variance_confirmed=None, shift=0.62
 ):
     # variance_confirmed defaults to what a healthy-solver check records: True exactly when no
-    # spread gate fired. Pass False to model an unhealthy solver or an unevaluable band, which
+    # spread gate fired. Pass False to model an unhealthy solver or an unevaluable gate, which
     # record no driver at all.
     if variance_confirmed is None:
         variance_confirmed = (
@@ -3162,8 +3258,8 @@ def test_confirmed_fragility_beside_a_mean_shift_failure_stays_invalid():
     assert verdict == DiagnosticVerdicts.NOT_CERTIFIED
 
 
-def test_below_band_ratio_beside_a_mean_shift_failure_suppresses_the_caveat():
-    # warning_drivers used to be gated on `status == WARNING`, so a below-band SE ratio went
+def test_a_conservative_se_ratio_beside_a_mean_shift_failure_suppresses_the_caveat():
+    # warning_drivers used to be gated on `status == WARNING`, so a low-side SE ratio went
     # unrecorded whenever the mean-shift gate FAILED on the same run. The caveat block then
     # announced that the variance had been confirmed -- on a run whose bootstrap SEs had just
     # come in under their own null band.
@@ -3412,7 +3508,7 @@ def _warn_tier(
     name="multiplier_bootstrap", status=CheckStatuses.WARNING, shift=0.4, **kwargs
 ):
     # A warn-tier shift reads WARNING only on a check that confirmed the variance; one whose
-    # solver was unhealthy or band unevaluable reads INDETERMINATE with the same drivers.
+    # solver was unhealthy or SE-ratio gate unevaluable reads INDETERMINATE with the same drivers.
     return _resolve_check(name, status, [], ["mean_shift"], shift=shift, **kwargs)
 
 
@@ -3457,8 +3553,10 @@ def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
     # 95% Wald interval centered on this estimate is usable" directly under "NOT CERTIFIED --
     # DO NOT REPORT the adjusted sandwich variance as validated". (The tail-coverage gate is off
     # because it fails this fixture outright; that case is
-    # test_a_location_failure_on_an_unhealthy_bootstrap_gets_no_next_step.)
+    # test_a_location_failure_on_an_unhealthy_bootstrap_gets_no_next_step. The SE-ratio gate is
+    # off so that the drivers are the mean shift's alone.)
     _without_the_tail_coverage_gate(monkeypatch)
+    _without_the_se_ratio_gate(monkeypatch)
     _fail_the_first_resolves(monkeypatch, 3)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
@@ -3488,31 +3586,33 @@ def test_an_unhealthy_bootstrap_is_not_quoted_as_having_confirmed_the_variance(
 
 
 def test_both_resolve_checks_record_whether_they_confirmed_the_variance(monkeypatch):
-    # The warn-tier mean shift with the tail-coverage gate off, as in
+    # The warn-tier mean shift with the tail-coverage and SE-ratio gates off, as in
     # test_multiplier_bootstrap_warns_on_a_location_only_mean_shift.
-    _without_the_tail_coverage_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
-    bootstrap = _run_scalar_bootstrap(
-        _narrow_bump_map(w, 0.55, 0.5),
-        stacks,
-        B,
-        V_hat,
-        d.DiagnosticConfig(
-            num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
-        ),
-    )
-    # The same estimating function for both checks, at the default quantile tolerance.
-    exact = _run_scalar_exact_check(
-        _narrow_bump_map(w, 0.55, 0.5),
-        stacks,
-        B,
-        V_hat,
-        d.DiagnosticConfig(
-            num_exact_directions=15,
-            nonlinear_solver_max_iterations=200,
-        ),
-    )
+    with monkeypatch.context() as location_gates_only:
+        _without_the_tail_coverage_gate(location_gates_only)
+        _without_the_se_ratio_gate(location_gates_only)
+        bootstrap = _run_scalar_bootstrap(
+            _narrow_bump_map(w, 0.55, 0.5),
+            stacks,
+            B,
+            V_hat,
+            d.DiagnosticConfig(
+                num_bootstrap_draws=100, nonlinear_solver_max_iterations=200
+            ),
+        )
+        # The same estimating function for both checks, at the default quantile tolerance.
+        exact = _run_scalar_exact_check(
+            _narrow_bump_map(w, 0.55, 0.5),
+            stacks,
+            B,
+            V_hat,
+            d.DiagnosticConfig(
+                num_exact_directions=15,
+                nonlinear_solver_max_iterations=200,
+            ),
+        )
     for result in (bootstrap, exact):
         assert result.status == CheckStatuses.WARNING
         assert result.metrics["variance_confirmed"] is True
@@ -3779,7 +3879,7 @@ def test_tail_quantile_shifts_split_a_displacement_from_a_width_change():
     assert widened["width_shift_se"] == pytest.approx(-widened["lower_shift_se"])
 
 
-def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks():
+def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks(monkeypatch):
     # The narrow bump moves the tails ~0.55 SE together. The exact check, at its default
     # quantile tolerance, used to fail that as a VARIANCE finding -- so turning on
     # compute_exact_nonlinear_roots turned the bootstrap's CERTIFIED into INVALID. Both checks
@@ -3787,6 +3887,11 @@ def test_a_tail_displacement_is_a_location_finding_in_both_resolve_checks():
     # size: a 95% Wald interval covers ~91.5% here, under the 92.1% failing level, although the
     # average re-solve moved only ~0.38 SE (warn tier). Before that gate, both certified it with
     # a caveat promising ~93%.
+    #
+    # The SE-ratio gate is off so that the displacement is all there is to read; with it on,
+    # the bump's 7% of extra spread is a width warning beside the location failure
+    # (test_the_se_ratio_gate_reads_the_spread_of_a_displacing_map).
+    _without_the_se_ratio_gate(monkeypatch)
     stacks, B, V_hat = _scalar_bootstrap_inputs()
     w = math.sqrt(float(V_hat[0, 0]))
     gmap = _narrow_bump_map(w, 0.55, 0.5)
@@ -4098,8 +4203,8 @@ def test_the_bootstrap_flags_a_tail_displacement_its_other_gates_cannot_see():
     )
     # Every gate the bootstrap had before is quiet ...
     assert result.metrics["mean_shift_se"] < result.metrics["mean_shift_warn_threshold"]
-    band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert band_lo < result.metrics["se_ratio_by_target"]["theta_0"] < band_hi
+    assert result.metrics["se_ratio_warned"] is False
+    assert result.metrics["se_ratio_conservative"] is False
     assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
     # ... and the tail reading is not.
     assert result.status == CheckStatuses.WARNING
@@ -4365,7 +4470,7 @@ def test_the_tail_gates_judge_the_target_with_the_lowest_bound():
     "drivers",
     [["wald_width"], ["mean_shift", "wald_width"], ["wald_coverage", "wald_width"]],
 )
-def test_a_tail_width_failure_is_invalid_like_an_above_band_se_ratio(name, drivers):
+def test_a_tail_width_failure_is_invalid_like_a_failing_se_ratio(name, drivers):
     check = _resolve_check(name, CheckStatuses.FAILED, drivers)
     assert not d._is_location_only(check)
     verdict, _ = _verdict_for(check)
@@ -4425,10 +4530,10 @@ def _scalar_step_bootstrap(k, k_low, start, span):
 
 
 def _assert_only_the_tail_shape_sees_it(result):
-    # The spread is inside its band, the map is odd so neither the average nor the tail-location
-    # reading moves, and every re-solve converged.
-    band_lo, band_hi = result.metrics["se_ratio_null_band"]
-    assert band_lo < result.metrics["se_ratio_by_target"]["theta_0"] < band_hi
+    # The spread is within its limits, the map is odd so neither the average nor the
+    # tail-location reading moves, and every re-solve converged.
+    assert result.metrics["se_ratio_warned"] is False
+    assert result.metrics["se_ratio_conservative"] is False
     assert result.metrics["mean_shift_se"] < result.metrics["mean_shift_warn_threshold"]
     assert result.metrics["wald_coverage_upper_by_target"]["theta_0"] == pytest.approx(
         0.95, abs=1e-6
@@ -4446,7 +4551,7 @@ def test_the_bootstrap_fails_a_symmetric_tail_spill_its_other_gates_cannot_see()
     assert result.metrics["failure_drivers"] == ["wald_width"]
     assert result.metrics["variance_confirmed"] is False
     assert any("interval's WIDTH" in message for message in result.warnings)
-    # A width failure is INVALID, like an above-band SE ratio, and gets no location NEXT STEP.
+    # A width failure is INVALID, like a failing SE ratio, and gets no location NEXT STEP.
     report = _report_with_verdict({"multiplier_bootstrap": result})
     assert report.verdict == DiagnosticVerdicts.INVALID
     assert d._verdict_next_step_lines(report) == []

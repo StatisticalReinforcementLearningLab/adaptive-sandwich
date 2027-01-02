@@ -16,8 +16,9 @@ report.verdict, report.verdict_basis, report.classification
 
 **`report.verdict` is the decision-level answer to "can I report the adjusted sandwich
 variance?"** in four values --
-`certified` (report it; `verdict_basis` says whether the multiplier bootstrap verified the SEs
-or the run was quiet enough that the calibrated screen never called for it), `conservative`
+`certified` (report it, with any CAVEAT line; `verdict_basis` says whether the multiplier
+bootstrap ran and nothing in it failed, or the run was quiet enough that the calibrated screen
+never called for it), `conservative`
 (report it, width likely inflated -- the one finding `classification` structurally cannot
 surface, because warnings never move it), `uncertifiable` (no verdict was reached -- fragility,
 censoring, or the screen called for the bootstrap and it didn't run), and `invalid` (something
@@ -36,7 +37,7 @@ existed carry an empty string -- fall back to reading `classification` plus `war
   gate), a re-solve failure rate whose Clopper-Pearson lower bound clears
   `bad_direction_probability_target` (confirmed fragility, both re-solve checks), or a material
   distortion measured by the opt-in checks: the exact-nonlinear check's gates, or
-  `check_multiplier_bootstrap` finding bootstrap SEs above their null band (the sandwich SE
+  `check_multiplier_bootstrap` finding bootstrap SEs past their fail limit (the sandwich SE
   understated -- the anticonservative direction). Stop and look at
   `check_results`/`input_check_results` before trusting anything else in the report.
 - **`indeterminate`** -- an unstable solve, `g_tilde` undefined at too many (but not all) of
@@ -81,9 +82,10 @@ a genuine statistical finding (e.g. the root wasn't actually solved) can look id
 | `classification == "indeterminate"`, `bread_stability` is the culprit | `numerical_sensitivity_max_relative_se_change` | The reported SEs move under a numerically negligible perturbation of the bread -- numerical fragility distinct from identification (the rank gate, which *fails*, covers that). |
 | `classification == "locally_supported"`, but `warnings` is non-empty | Which check's name prefixes each warning string | `local_nonlinearity` and `influence_concentration` warnings never change the classification (see section 3, and section 4.4 for influence_concentration specifically -- it has *no* path to anything but `PASSED`/`WARNING` at all) -- read them yourself, they're the two checks most likely to have something real to say even when nothing "failed." |
 | You turned on the expensive checks and got `indeterminate` from `exact_nonlinear_perturbation` | `root_failure_fraction`/`num_converged_trials` vs. `num_trials`, then `mean_shift_gate_evaluable` and the warnings | Either some continuation solves failed but not enough to statistically confirm a rate above target (a confirmed rate -- Clopper-Pearson lower bound over `bad_direction_probability_target` -- reads `failed`, not `indeterminate`; the unhealthy gate below that is driven by the *observed* fraction, so zero observed failures no longer reads `indeterminate` at small direction counts), or a distortion gate could not be evaluated at all (typically a singular target covariance), which is deliberately not a pass. The distortion statistics you do get were computed on the converged subset only, which is optimistically selected -- treat them as a lower bound on trouble. `root_failure_upper_bound` (Clopper-Pearson) is still reported if you want the certified bound; ~300+ directions for a ~1% one. |
-| `multiplier_bootstrap` is `failed` | `root_failure_fraction` and its lower bound first, then `se_ratio_by_target` vs. `se_ratio_null_band`, `mean_shift_se` vs. `mean_shift_threshold`, `wald_coverage_worst_upper`, `wald_width_worst_upper` and `wald_total_worst_upper` vs. `wald_coverage_fail_level` | Confirmed fragility (the re-solve failure rate's Clopper-Pearson lower bound clears `bad_direction_probability_target` -- the equation measurably cannot be re-solved under resampling-scale perturbations), bootstrap SEs above the null band for at least one identified target (the sandwich SE likely *understated* -- the dangerous direction), systematically displaced resampled roots (curvature bias: an average shift past the `0.50 SE` failing floor, or tails displaced enough that a Wald interval covers under `92.1%`), or resampled roots whose tails are too heavy for `+/-1.96` SE at their own standard deviation (`wald_width`). Do not report the interval as-is. Check `failure_drivers`: if it holds only location gates (`mean_shift`, `wald_coverage`), only the interval's CENTER is at fault, which is why the verdict is `not_certified` rather than `invalid`. Whether the variance itself was verified is a separate question: check `variance_confirmed`, since an unhealthy solver or an unevaluable SE band records no driver. No interval in the package is validated to correct a location failure; the percentile refit bootstrap follows the re-solved estimates, so it moves the same way as the shift (see the ADR 0002 addendum). `wald_width` makes it `invalid`. |
-| `multiplier_bootstrap` is `warning` | `se_ratio_by_target` below the band | Bootstrap SEs sit *below* the sandwich's: the sandwich is likely overstating uncertainty (the conservative blow-up direction ADS-142 found to be the common failure mode). The interval's direction is trustworthy; its width is inflated. |
-| `multiplier_bootstrap` is `indeterminate` | `root_failure_fraction`, `se_ratio_band_unevaluable_targets`, `mean_shift_gate_evaluable` | Either re-solves failed at a rate above target but below statistical confirmation (a confirmed rate reads `failed`), or a gate could not be fully evaluated -- e.g. a target with no identified sandwich SE to compare against, so no SE comparison was performed for it. Both read as "cannot certify," not "probably fine": the check is built never to pass on an unevaluated or optimistically censored comparison. Whether that design property translates into catching real anticonservative designs is what the in-flight bootstrap-validation experiment (`docs/adr/0002`, "Follow-up experiments") is meant to measure -- wave 2 itself contained no anticonservative cells to test it on. |
+| `multiplier_bootstrap` is `failed` | `root_failure_fraction` and its lower bound first, then `se_ratio_corrected_by_target` and its lower bound vs. `se_ratio_fail_limit` and `se_ratio_warn_limit`, `mean_shift_se` vs. `mean_shift_threshold`, `wald_coverage_worst_upper`, `wald_width_worst_upper` and `wald_total_worst_upper` vs. `wald_coverage_fail_level` | Confirmed fragility (the re-solve failure rate's Clopper-Pearson lower bound clears `bad_direction_probability_target` -- the equation measurably cannot be re-solved under resampling-scale perturbations), bootstrap SEs confidently past the fail limit for at least one identified target once the sampling error of the draws is divided out (the sandwich SE likely *understated* -- the dangerous direction), systematically displaced resampled roots (curvature bias: an average shift past the `0.50 SE` failing floor, or tails displaced enough that a Wald interval covers under `92.1%`), or resampled roots whose tails are too heavy for `+/-1.96` SE at their own standard deviation (`wald_width`). Do not report the interval as-is. Check `failure_drivers`: if it holds only location gates (`mean_shift`, `wald_coverage`), only the interval's CENTER is at fault, which is why the verdict is `not_certified` rather than `invalid`. Whether the variance itself was verified is a separate question: check `variance_confirmed`, since an unhealthy solver or an unevaluable SE comparison records no driver. No interval in the package is validated to correct a location failure; the percentile refit bootstrap follows the re-solved estimates, so it moves the same way as the shift (see the ADR 0002 addendum). `se_ratio_above` or `wald_width` makes it `invalid`. |
+| `multiplier_bootstrap` is `warning`, `warning_drivers` holds `se_ratio_below` | `se_ratio_corrected_by_target` and its upper bound vs. `se_ratio_conservative_limit` | Bootstrap SEs sit *below* the sandwich's, with confidence, by more than the conservative limit: the sandwich is likely overstating uncertainty (the conservative blow-up direction ADS-142 found to be the common failure mode). The interval's direction is trustworthy; its width is inflated. The verdict is `conservative`. |
+| `multiplier_bootstrap` is `warning`, `warning_drivers` holds `se_ratio_above` | `se_ratio_corrected_by_target` and its lower bound vs. `se_ratio_warn_limit` | Bootstrap SEs sit *above* the sandwich's, with confidence, by enough to cost about a point of coverage, and not confidently past the fail limit. The verdict stays `certified` and a CAVEAT line quotes the ratio and the coverage it implies. `variance_confirmed` is false. When the ratio itself is past `se_ratio_fail_limit`, the CAVEAT line says so and names the setting to raise to settle which side of the limit it is on (`num_bootstrap_confirmation_draws` after the second pass). |
+| `multiplier_bootstrap` is `indeterminate` | `root_failure_fraction`, `se_ratio_unjudged_targets`, `mean_shift_gate_evaluable` | Either re-solves failed at a rate above target but below statistical confirmation (a confirmed rate reads `failed`), or a gate could not be fully evaluated -- e.g. a target with no identified sandwich SE to compare against, so no SE comparison was performed for it. Both read as "cannot certify," not "probably fine": the check is built never to pass on an unevaluated or optimistically censored comparison. Whether that design property translates into catching real anticonservative designs is what the in-flight bootstrap-validation experiment (`docs/adr/0002`, "Follow-up experiments") is meant to measure -- wave 2 itself contained no anticonservative cells to test it on. |
 | A re-solve check ran fewer trials than you configured (`num_trials` < `num_planned_trials`, or `monte_carlo_counts["num_bootstrap_draws_executed"]` < `num_bootstrap_draws`) | `early_stopped`, `early_stop_reason`, and the warning naming the truncation | The sequential early stop fired: too few trials could still converge to compute any ensemble statistic, so no completion could have passed -- the status is `failed` when the failure rate is statistically confirmed, `indeterminate` otherwise. Deliberate and (for real-sized plans) status-preserving, not a crash or a timeout -- section 4.6. The reported fractions and Clopper-Pearson bounds are computed on what actually ran, so they are wider, never narrower. |
 
 ## 3. `a_{j,l}` vs. `r_j`/`q_j` -- the headline metric and its raw ingredients
@@ -329,8 +331,8 @@ section and the decisions taken on them): `a_{j,l}` ranked *designs* by severity
 perfectly while replicating poorly within a cell, and the exact check's `a^NL` predicted
 per-replicate variance accuracy nowhere (`|rho| <= 0.19`, and `<= 0.06` where the continuation
 solver was healthy) -- so neither is a per-dataset verdict. That is why the bootstrap was written:
-it re-solves nonlinearly and judges
-against a self-calibrating null band rather than an engineering tolerance, so it is the only
+it re-solves nonlinearly and judges an SE comparison
+that needs no engineering tolerance of its own, so it is the only
 instrument in the suite built to answer "is *this* dataset's SE right." Its empirical validation
 is still pending: the `ads142_bootstrap_validation.sh` run against five known-truth wave-2 cells
 is listed as in flight, with expected-per-cell outcomes only, not measured ones. The exact check
@@ -342,26 +344,30 @@ than certification).
 re-differentiated, which is what makes hundreds of directions tractable; each continuation step
 runs to its iteration budget, its residual tolerance, or the divergence abort described at the end
 of this section) instead of a one-step
-Taylor correction, then reports `se_ratios` (generalized-eigenvalue nonlinear-to-linear SE ratios),
+Taylor correction, then reports `se_ratios` (generalized-eigenvalue nonlinear-to-linear SE ratios,
+as drawn), `se_ratio_corrected_by_target` (the per-target ratio the SE comparison is judged on),
 `mean_shift_se`, `wald_coverage_by_target`, `wald_width_by_target`, `wald_total_by_target`, `quantile_shifts_se`, and Clopper-Pearson upper bounds
 on root-failure/branch-change/
 domain-failure fractions. Ensemble statistics are computed on **converged** solves only, and the
-`se_ratios` verdict is judged against a **simulated finite-J null band** for the observed
-converged pattern, not a fixed band -- the former hardcoded `[0.95, 1.05]` band ignored the
-finite-direction sampling noise of the ensemble covariance and failed 100% of the ADS-142
+SE comparison is the bootstrap's SE-ratio gate (described under `check_multiplier_bootstrap`
+below): the sampling error of the directions is divided out of each target's ratio, so an
+affine map reads exactly `1` at any number of directions. Two earlier gates did not allow for
+that error correctly. A hardcoded `[0.95, 1.05]` band ignored it and failed 100% of the ADS-142
 experiment's 6,648 replicates, near-affine cells included (`docs/adr/0002`, results section).
+The simulated finite-J range that replaced it (`se_ratio_null_band`, still reported) was wide
+enough to hold it, and so was left by a fixed share of exactly linear runs.
 Three-tier status logic: `failed` if a distortion gate fires on the converged subset
-(above-band `se_ratios`; `mean_shift_se` above `mean_shift_threshold`; a tail-coverage
+(`se_ratio_failed`; `mean_shift_se` above `mean_shift_threshold`; a tail-coverage
 bound below `wald_coverage_fail_level`; a change in the width between the 2.5% and 97.5% points
 beyond
 `quantile_shift_tolerance_se`, `0.10` by default -- a shift that moves both together is a
-displacement, left to the location gates; below-band
-`se_ratios` counts only when
+displacement, left to the location gates; `se_ratio_conservative`
+counts only when
 the solver is healthy, since convergence-censoring itself compresses the ensemble);
 `indeterminate` if too few solves converged, or gates pass but the observed failure fraction
 exceeds `config.bad_direction_probability_target` (a pass on the optimistically-censored subset
 is unearned; a failure on it is trustworthy), or a gate could not be evaluated at all -- an
-unevaluable `se_ratios` comparison (singular target covariance), mean-shift gate or
+unevaluable SE-ratio gate (a target with no identified variance), mean-shift gate or
 tail-coverage gates are `indeterminate`, never `passed`; `passed` otherwise.
 
 `mean_shift_se` is measured on complete `+/-` pairs only and compared against TWO banded
@@ -384,13 +390,13 @@ That assumption is why there are tail-coverage gates. A Wald interval's coverage
 in the tails, and neither the average nor the standard deviation describes them: two bends near
 `+/-2 SE` that leave `92.9%` coverage move the average only `0.14 SE`, and a distortion that keeps
 the standard deviation at 1 SE while pushing mass out past `1.96 SE` can leave `89.5%` with the
-SE ratio inside its band. Both readings match the re-solved draws to the linearized ones quantile
+SE ratio exactly 1. Both readings match the re-solved draws to the linearized ones quantile
 by quantile. The tail-location reading (`wald_coverage_by_target`) reads off the coverage of an
 interval sized to the re-solves' own spread, placed on the estimate: exactly `95%` under any
 symmetric distortion and exactly the rigid-shift formula for a rigid shift. A firing is a
 location finding, routed like a mean shift. The tail-shape reading (`wald_width_by_target`) reads
 off the coverage of `+/-1.96 SE` at the re-solves' own standard deviation and center: exactly
-`95%` under any affine map. A firing is a width finding, routed like an above-band SE ratio. The
+`95%` under any affine map. A firing is a width finding, routed like an SE ratio above its limits. The
 two can each stay above the failing level while their combination does not -- re-solves a little
 off center with tails a little heavy read `92.9%` and `93.2%` while the interval covers `91.5%`
 -- so the tail-total reading (`wald_total_by_target`) reads the reported interval's coverage of
@@ -418,11 +424,71 @@ check's row, not as "the reported VARIANCE was confirmed".
 
 **`check_multiplier_bootstrap`** (see `docs/diagnostics.md` section 3b) reuses the same
 continuation machinery to re-solve the equation under frozen-score multiplier-bootstrap draws
-and compares bootstrap SEs against the sandwich SEs, judged against their own simulated null
-band -- the per-dataset, no-simulator verdict. The band is applied **per target, over the targets
-whose ratio is finite**: an unidentified target (zero sandwich SE) is listed in
-`se_ratio_band_unevaluable_targets` and blocks a `passed`, but no longer silences the comparison
-for its identified siblings. It shares the exact check's banded mean-shift gate and its two
+and compares bootstrap SEs against the sandwich SEs -- the per-dataset, no-simulator verdict.
+
+What is compared is not the ratio of the two as drawn (`se_ratio_by_target`). A hundred draws'
+own standard deviation is off by about 7% from draw set to draw set, whatever the estimator,
+and that error is known exactly here: the same draws pushed through the sandwich's
+linearization have a standard deviation that should equal the reported SE. Dividing the two
+standard deviations takes the error out. The result, `se_ratio_corrected_by_target`, is
+exactly `1` when the estimating equation is affine and reads `k` when the re-solved estimates
+spread `k` times as far as the linearization says. It comes with a lower and an upper
+confidence bound from resampling the draws, and is held to three limits that stand for the
+same coverage levels as the mean-shift floors:
+
+| What the check found | Status | Verdict |
+| --- | --- | --- |
+| Lower bound above `1.044` (a 95% interval would cover under `94.0%`) | `warning` | `certified`, with a CAVEAT line |
+| Lower bound above `1.116` (under `92.1%`) | `failed` | `invalid` |
+| Upper bound below `0.849` (over `97.9%`) | `warning` | `conservative` |
+
+Each row is decided by a bound, not by the ratio itself, so that a finding reflects the
+dataset and not which draws came up. A ratio that is itself above `1.116` while its lower
+bound is between `1.044` and `1.116` reads `warning`, and the CAVEAT line then says the run
+could not tell a caveat from a failure, and names the setting to raise to narrow the bound.
+If the lower bound is under `1.044` as well, that pass reports nothing about the ratio.
+With 100 antithetic pairs a true ratio of `1.16` fails on about three runs in ten and `1.30`
+on nearly all; with 400 pairs `1.16` fails on about 85%.
+
+That is why the bootstrap runs in **two passes**. The first uses `num_bootstrap_draws`
+(100). If none of the gates that read the draws reports anything and every target's
+estimated ratio is inside the limits, it is the result. Otherwise the check is run again with
+`num_bootstrap_confirmation_draws` (400), whose draws begin with the first pass's, and the
+second run is the one reported; its row in the summary says so, and `metrics["first_pass"]`
+keeps what the first pass read. A run with nothing to find pays for 100 draws. A run that
+takes the second pass pays for both, and is read exactly as 400 draws would read it. Failed
+re-solves alone do not bring a second pass: that reading (`indeterminate`, or `failed` on
+`solver_fragility`) is about the solver, and it is reported from the first pass. Set
+`num_bootstrap_confirmation_draws=0` to keep to one pass.
+
+A finding on the high side means the re-solved estimates really do spread further than the
+linearization predicts. Whether the interval then covers less often depends on the design
+(`docs/adr/0002`, addendum of 2027-01-01). Across 102 simulated two-cohort designs, the
+deployments this gate failed held most of the intervals that missed wherever intervals
+undercovered. They covered as well as the rest where a nuisance parameter's true value sits
+at a point where the target does not respond to it and the cohort that estimates it is small.
+So read `invalid` from this gate as "the linearization the SE is built on is measurably off
+here", and look at where the fitted nuisance parameters sit before concluding the interval is
+too narrow.
+
+No finding from this gate is not a clearance either. The re-solves share the fit's blind
+spots: a policy parameter resting on a clip usually stays there in the re-solves, and a
+variance estimate that is noisy because there are few subjects looks linear. In both cases
+simulated intervals covered less often than stated and most runs read `certified`.
+
+When some re-solves fail, the lower bound is computed so that leaving them out cannot raise
+it: their linear predictions, which need no solve, stay in the comparison. A high-side finding
+beside failed re-solves therefore stands.
+
+Through lifejacket 2.1.0 the ratio as drawn was judged instead, against a simulated range wide
+enough to hold the draws' sampling error (`se_ratio_null_band`, still reported). One exactly
+linear run in twenty falls outside such a range by construction, so a share of sound runs read
+`invalid` or `conservative` for their draws alone. If you have such a result from an earlier
+version, rerunning the diagnostics is enough to re-read it.
+
+The gate is applied **per target**: an unidentified target (zero sandwich SE) is listed in
+`se_ratio_unjudged_targets` and blocks a `passed`, but does not silence the comparison
+for its identified siblings. The check shares the exact check's banded mean-shift gate and its
 tail-coverage gates verbatim.
 `multiplier_bootstrap="auto"` runs it only when
 the cheap `a_{j,l}` screen (`bootstrap_screen_a_jl_threshold`, default `0.05`) trips **or**
@@ -672,16 +738,18 @@ stop here -- section 4.6. A quiet report plus a passing bootstrap is the stronge
 package can say from a single run, but note what is behind each half: the cheap checks' operating
 characteristics were measured in ADS-142, while the bootstrap's own validation run is still in
 flight (`docs/adr/0002`, "Follow-up experiments"), so its passing verdict currently rests on its
-construction -- a self-calibrating null band against a nonlinear re-solve -- rather than on
-measured accuracy.
+construction -- an SE comparison against a nonlinear re-solve, with the draws' own sampling
+error divided out -- rather than on measured accuracy.
 
 **Q: Isn't the multiplier bootstrap too slow to just turn on?**
 A: Not any more, and if you were told otherwise the advice predates the fix that stopped
 `analyze_dataset` rebuilding its whole `g_tilde` precompute on every call. Measured locally at
 `n=100`/`T=50`, the default 100-paired-draw check is `12.7-21.7 s` next to a `6.6 s` suite; the
-same work projects to `~1.8 h` under the old closure. See section 4.6 for the caveats (laptop, not
-cluster; fragile-cell re-measurement on the cluster still pending) and `docs/diagnostics.md`
-section 3c for the knobs.
+same work projects to `~1.8 h` under the old closure. A run whose first 100 draws report a
+finding, or put an SE ratio past a limit without one, takes a second pass of 400 draws, about
+four times the first pass again; other runs do not. See section 4.6 for the caveats (laptop,
+not cluster; fragile-cell re-measurement on the cluster still pending) and
+`docs/diagnostics.md` section 3c for the knobs.
 
 **Q: Can I just lower `nonlinear_correction_tolerance_se` to make warnings go away?**
 A: You can, but know what the number can and can't do: the ADS-142 calibration
@@ -732,8 +800,10 @@ the failures it predicts are conservative); `p_max`'s 0.5 default is essentially
 `a_{j,l}`'s 0.10 is a design-severity gauge whose calibrated per-dataset role is the 0.05
 bootstrap screen; `check_bread_stability` deliberately keeps `indeterminate` as its ceiling
 (a `failed` tier was measured and rejected); the exact check's and bootstrap's ensemble gates
-are simulated exact nulls rather than tolerances (`mean_shift_warn_tolerance_se` and
-`mean_shift_tolerance_se` survive as coverage-calibrated floors under that check's null band);
+allow for their own sampling error rather than relying on tolerances
+(`mean_shift_warn_tolerance_se` and `mean_shift_tolerance_se` survive as coverage-calibrated
+floors under the mean-shift gate's simulated null, and the SE-ratio gate's three limits are
+derived from those floors' coverage levels);
 and `backward_residual_tolerance` and
 the sum-to-zero displacement gates are correctness smoke detectors pinned to machine behavior.
 Read the ADR before changing a default -- it records not just the values but the evidence and the

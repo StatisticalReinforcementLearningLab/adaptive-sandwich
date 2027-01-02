@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import re
+import statistics
 import sys
 import textwrap
 from collections.abc import Callable, Sequence
@@ -342,9 +343,10 @@ class DiagnosticConfig:
     # observed root. Policy adaptivity propagates through the stacked eta-equations exactly as it
     # does in the adjusted sandwich itself; the comparison of bootstrap SEs to sandwich SEs
     # therefore isolates linearization/normal-approximation error, holding the stacked model
-    # fixed. Its acceptance band is simulated from the exact finite-draw null (see
-    # _simulate_perturbation_null_bands), NOT an engineering tolerance -- unlike most tolerances
-    # in this dataclass it needs no simulator calibration.
+    # fixed. Its SE comparison adds no tolerance of its own to calibrate: the sampling error
+    # of the draws themselves is divided out of the bootstrap/sandwich SE ratio
+    # (_se_ratio_readings), and what is left is held to limits derived from the mean-shift
+    # floors' coverage levels (_se_ratio_limits).
     # "off" | "auto" | "always": "auto" runs the bootstrap only when check_local_nonlinearity's
     # headline a_{j,l} exceeds bootstrap_screen_a_jl_threshold (or that check did not PASS), using
     # the cheap check as a screen for the expensive one. The 0.05 default screen comes from the
@@ -365,7 +367,23 @@ class DiagnosticConfig:
     # ensemble with solves near the convergence boundary, where a ~5e-7 perturbation could flip
     # a convergence flag, is unmeasured. Pass "off" to opt out.
     multiplier_bootstrap: str = "auto"
+    # The bootstrap runs in up to two passes (check_multiplier_bootstrap_in_passes). The first
+    # uses num_bootstrap_draws. When its draws leave a question open -- a gate that reads them
+    # reported a finding, or a target's estimated SE ratio is past a limit its bound did not
+    # reach -- the check is run again with num_bootstrap_confirmation_draws, and the second run
+    # is the one reported. The draws of the second run begin with those of the first, so it is
+    # the first pass continued, not a second opinion. Failed re-solves alone do not bring a
+    # second pass (_bootstrap_second_pass_reason).
+    # Why two sizes: a finding is judged at a confidence bound on the SE ratio, and at 100
+    # draws that bound is wide -- a true ratio of 1.16, which costs four points of coverage,
+    # fails 28% of the time at 100 draws and 85% at 400 -- while a run with nothing to find
+    # reads the same at either size and should not pay for the larger one. Measured on
+    # simulated ensembles, the two passes fail exactly as often as 400 draws for every run
+    # would, call conservative within a point of it and warn within five, and take the second
+    # pass on no linear or nearly linear run (ADR 0002, addendum of 2027-01-01). A value at or
+    # below num_bootstrap_draws turns the second pass off.
     num_bootstrap_draws: int = 100
+    num_bootstrap_confirmation_draws: int = 400
     bootstrap_screen_a_jl_threshold: float = 0.05
     # "rademacher" (default) | "mammen" | "gaussian". Mammen's two-point distribution also
     # matches third moments (better for skewed per-subject contributions); "gaussian" matches
@@ -373,17 +391,24 @@ class DiagnosticConfig:
     # jax.random, this one from np.random.default_rng, so a shared seed gives different streams),
     # and is mostly useful for A/B-ing the two distributions.
     bootstrap_multiplier_distribution: str = "rademacher"
-    # Monte Carlo sample count for the finite-draw null bands shared by the bootstrap check and
-    # check_exact_nonlinear_perturbations' se_ratios gate. The bands replace the former fixed
-    # [0.95, 1.05] se_ratios band, which ignored the J-direction sampling noise of the ensemble
-    # covariance and consequently failed 100.0% of 6,648 replicates -- including provably
-    # near-affine ones -- in the ADS-142 experiment (max-eigenvalue noise alone spans ~[0.81,
-    # 1.20] at J=50 under perfect linearity).
+    # Monte Carlo sample count for the finite-draw null simulation shared by both re-solve
+    # checks (_simulate_perturbation_null_bands). It supplies the mean-shift gate's null
+    # quantile, and the ranges both checks report next to their uncorrected SE ratios
+    # (se_ratio_null_band): where an exactly linear run's ratio falls from the sampling error
+    # of the draws alone. Those ranges are reported for reading the uncorrected ratios and are
+    # not a gate; the SE comparison is judged on the corrected ratio (_se_ratio_readings).
+    # History: the ranges replaced a fixed [0.95, 1.05] se_ratios band, which ignored the
+    # J-direction sampling noise of the ensemble covariance and consequently failed 100.0% of
+    # 6,648 replicates -- including provably near-affine ones -- in the ADS-142 experiment
+    # (max-eigenvalue noise alone spans ~[0.81, 1.20] at J=50 under perfect linearity). As a
+    # gate they were in turn replaced because a range wide enough to hold that noise is left
+    # by a fixed share of exactly linear runs (docs/adr/0002, the SE-ratio addendum).
     num_null_band_samples: int = 2000
     # Resamples behind the tail-coverage gates' upper confidence bounds (_tail_coverage_readings):
     # each draws the ensemble's perturbations again with replacement and re-reads all three tail
     # readings. At 200 the bound's own Monte Carlo error is a few tenths of a coverage point,
-    # well inside the two-point gap between the levels.
+    # well inside the two-point gap between the levels. The SE-ratio gate's confidence bounds
+    # resample the same way, the same number of times (_se_ratio_readings).
     tail_coverage_resamples: int = 200
 
     compute_influence_and_overlap_checks: bool = True
@@ -644,7 +669,8 @@ def _verdict_label(verdict: str) -> str:
 # run actually has a basis, since it is meaningless on the other three verdicts.
 _BASIS_LEGEND = {
     VerdictBases.BOOTSTRAP: (
-        "the bootstrap ran and its standard errors agreed with the sandwich's"
+        "the bootstrap comparison ran and nothing in it failed; see its findings and "
+        "any CAVEAT line"
     ),
     VerdictBases.SCREEN: (
         "the run was quiet enough that the bootstrap was never needed"
@@ -1112,7 +1138,7 @@ def _location_next_step_lines(report: DiagnosticReport) -> list[str]:
     # The block's whole claim is "the variance was confirmed, only the center was not", so it
     # must be suppressed when ANY re-solve check reports a spread finding -- not merely when
     # the one being quoted does. With both expensive checks enabled they can disagree: the
-    # exact check can be location-only while the bootstrap has an above-band SE ratio, and
+    # exact check can be location-only while the bootstrap has a failing SE ratio, and
     # scoping this test to the candidate alone would print "the variance was confirmed" under
     # an INVALID verdict that says the opposite.
     spread_findings = set()
@@ -1143,7 +1169,8 @@ def _location_next_step_lines(report: DiagnosticReport) -> list[str]:
     failed, _, worst_name, worst_result, fired = worst
 
     # First claim: "the reported VARIANCE was confirmed by <check>". A check can measure a
-    # displacement while its solver is unhealthy or its band unevaluable, and then it confirmed
+    # displacement while its solver is unhealthy or its SE-ratio gate unevaluable, and then it
+    # confirmed
     # nothing -- it reads INDETERMINATE, or (at the failing tier) a location-only FAILED that is
     # NOT_CERTIFIED for the same reason an INDETERMINATE check would be.
     if not _variance_confirmed(worst_result):
@@ -1257,17 +1284,39 @@ def _location_next_step_lines(report: DiagnosticReport) -> list[str]:
     )
 
 
+# The setting that sizes each re-solve check's ensemble, which the width caveat names when the
+# SE ratio is past its failing limit and the confidence bound is not. A bootstrap that took its
+# second pass was sized by num_bootstrap_confirmation_draws (_se_ratio_draw_setting).
+_SE_RATIO_DRAW_SETTINGS = {
+    "multiplier_bootstrap": "num_bootstrap_draws",
+    "exact_nonlinear_perturbation": "num_exact_directions",
+}
+
+
+def _se_ratio_draw_setting(check_name: str, metrics: dict[str, Any]) -> str:
+    if check_name == "multiplier_bootstrap" and metrics.get("num_passes") == 2:
+        return "num_bootstrap_confirmation_draws"
+    return _SE_RATIO_DRAW_SETTINGS[check_name]
+
+
 def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
     """
-    The caveat for a warn-tier finding of the tail-shape gate (wald_width), or [] when there is
-    none.
+    The caveat for a warn-tier WIDTH finding -- an SE ratio above its warning limit
+    (se_ratio_above) or the tail-shape gate (wald_width) -- or [] when there is none. When both
+    fired, or both re-solve checks did, it quotes the finding that leaves the interval the
+    least coverage.
 
     The width counterpart of _location_next_step_lines: a CERTIFIED or CONSERVATIVE run whose
-    re-solves' tails are heavy enough, for their standard deviation, to cost a point or two of
-    coverage would otherwise print an unqualified "report it". A failing-tier width finding
-    makes the run INVALID, whose verdict line already says not to report it, so it gets none.
-    Unlike the location caveat this one claims nothing about the SE comparison, so it needs no
-    agreement test beyond the verdict.
+    re-solves spread a little wider than the reported SE, or whose tails are heavy enough for
+    their standard deviation, to cost a point or two of coverage would otherwise print an
+    unqualified "report it". A failing-tier width finding makes the run INVALID, whose verdict
+    line already says not to report it, so it gets none. Unlike the location caveat this one
+    claims nothing about the SE comparison, so it needs no agreement test beyond the verdict.
+
+    An SE ratio fails only when its confidence bound clears the failing limit
+    (_evaluate_se_ratio_gate), so the warning tier also holds runs whose ratio is past that
+    limit on too few draws to be sure. For those the caveat says so and names the setting that
+    would settle it, since the coverage it quotes is then below the failing level.
 
     It names no remedy. For a symmetric tail distortion with no shift at all, the percentile
     refit bootstrap's interval matches the basic one, which is exact under the premise these
@@ -1284,25 +1333,68 @@ def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
         DiagnosticVerdicts.CONSERVATIVE,
     ):
         return []
-    worst = None
+    # (coverage the finding leaves the interval, what was measured) per warn-tier width finding.
+    found: list[tuple[float, str]] = []
     for name in ("multiplier_bootstrap", "exact_nonlinear_perturbation"):
         result = report.check_results.get(name)
-        if result is None or "wald_width" not in (
-            _status_drivers(result, "warning_drivers") or []
-        ):
+        if result is None:
             continue
+        drivers = _status_drivers(result, "warning_drivers") or []
         metrics = result.metrics
-        coverage = metrics.get("wald_width_worst", math.nan)
-        if not math.isnan(coverage) and (worst is None or coverage < worst[0]):
-            worst = (
-                coverage,
-                metrics.get("wald_coverage_warn_level", math.nan),
-                metrics.get("wald_width_worst_target") or "the worst-affected target",
-                name,
+        if "wald_width" in drivers:
+            coverage = metrics.get("wald_width_worst", math.nan)
+            target = (
+                metrics.get("wald_width_worst_target") or "the worst-affected target"
             )
-    if worst is None:
+            level = metrics.get("wald_coverage_warn_level", math.nan)
+            found.append(
+                (
+                    coverage,
+                    f"CAVEAT: {name} found the re-solved estimates' tails heavier than their "
+                    "standard deviation implies: matched quantile by quantile against the "
+                    "linearized draws, at their spread and centered on them, a 95% Wald "
+                    f"interval on {target} would cover about {coverage:.1%} of them (threshold "
+                    f"{level:.1%}). This is about the interval's width, which a comparison of "
+                    "standard deviations alone can pass.",
+                )
+            )
+        if "se_ratio_above" in drivers:
+            target = metrics.get("se_ratio_highest_target") or ""
+            ratio = (metrics.get("se_ratio_corrected_by_target") or {}).get(
+                target, math.nan
+            )
+            lower = (metrics.get("se_ratio_corrected_lower_by_target") or {}).get(
+                target, math.nan
+            )
+            fail_limit = metrics.get("se_ratio_fail_limit", math.nan)
+            # The ratio is past the failing limit and only its bound is not: the draws could
+            # not tell a caveat from a failure, and more of them can.
+            unsettled = (
+                f" The ratio itself is past the failure limit {fail_limit:.3g} and its "
+                "confidence bound is not, so this run could not tell a caveat from a "
+                f"failure: a larger {_se_ratio_draw_setting(name, metrics)} narrows the "
+                "bound."
+                if ratio > fail_limit
+                else ""
+            )
+            found.append(
+                (
+                    wald_coverage_at_se_ratio(ratio),
+                    f"CAVEAT: {name} found the re-solved estimates spread wider than the "
+                    f"reported SE: on {target or 'the worst-affected target'} their standard "
+                    f"deviation is {ratio:.3g} times it once the sampling error of the draws "
+                    f"themselves is divided out (at least {lower:.3g} at "
+                    f"{metrics.get('se_ratio_confidence_level', 0.95):.0%} confidence; "
+                    f"threshold {metrics.get('se_ratio_warn_limit', math.nan):.3g}), so a 95% "
+                    "Wald interval there would cover about "
+                    f"{wald_coverage_at_se_ratio(ratio):.1%} rather than 95%. This is about "
+                    f"the interval's width.{unsettled}",
+                )
+            )
+    found = [entry for entry in found if not math.isnan(entry[0])]
+    if not found:
         return []
-    coverage_value, level, target, name = worst
+    _, measured = min(found, key=lambda entry: entry[0])
     location_found = any(
         (
             set(_status_drivers(result, "failure_drivers") or [])
@@ -1326,15 +1418,8 @@ def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
         "in them, even one too small for the location checks to flag, moves it the same way "
         "and can lower coverage further."
     )
-    text = (
-        f"CAVEAT: {name} found the re-solved estimates' tails heavier than their standard "
-        "deviation implies: matched quantile by quantile against the linearized draws, at "
-        f"their spread and centered on them, a 95% Wald interval on {target} would cover about "
-        f"{coverage_value:.1%} of them (threshold {level:.1%}). This is about the interval's "
-        f"width, which a comparison of standard deviations alone can pass.{remedy}"
-    )
     return textwrap.wrap(
-        text,
+        f"{measured}{remedy}",
         width=_SUMMARY_TOTAL_WIDTH,
         subsequent_indent=" " * len("CAVEAT: "),
         break_long_words=False,
@@ -2997,8 +3082,10 @@ def _starvation_early_stop_reached(
     MAXIMALITY -- why nothing more aggressive is offered. Suppose instead c < 3 <= c + R and some
     target has a nonzero sandwich SE. Two completions give two different statuses: if every
     remaining trial fails the status is INDETERMINATE, while if 3 - c of them converge with
-    arbitrarily large rows, the per-target SD ratio exceeds any finite null band and the status is
-    FAILED. So no rule that cannot see the future outcomes may stop there. In particular
+    arbitrarily large rows, the re-solved/sandwich SE ratio exceeds any finite limit, its lower
+    confidence bound with it (three rows span at least two directions, which is all
+    _se_ratio_readings needs to resample), and the status is FAILED. So no rule that cannot see
+    the future outcomes may stop there. In particular
     "the solver is certainly unhealthy" is NOT a stopping condition: unhealthiness only confines
     the status to {FAILED, INDETERMINATE}, because both checks deliberately rank the FAILED rung
     ABOVE the unhealthy rung so that a distortion measured on the optimistically-selected
@@ -3104,6 +3191,12 @@ def _simulate_perturbation_null_bands(
     num_null_band_samples comment on DiagnosticConfig). Every statistic banded here is invariant
     under the whitening z -> V_L^{-1/2} z, so the simulation runs at V_L = I and applies to any
     positive-definite V_L.
+
+    What each band is for. The LOCATION quantile is the mean-shift gate's null threshold. The
+    two SPREAD bands are no longer a gate: both checks report them next to their uncorrected SE
+    ratios, as the range those ratios fall in from the sampling error of the draws alone, and
+    judge the SE comparison on the corrected ratio instead (_se_ratio_readings), whose value
+    under this H0 does not vary from ensemble to ensemble.
 
     Returns two-sided bands for the two SPREAD statistics -- an envelope for the min/max
     sqrt-generalized-eigenvalue "se_ratios" statistic, and a per-target SD-ratio band
@@ -3591,7 +3684,7 @@ def _implied_wald_coverage(
     How it is read. On the quantile matching (_quantile_matching), the interval is sized to the
     re-solves' own spread -- half the distance between the re-solved values matched to the
     linearized +/-1.96 -- so a change of spread or of tail shape does not count here: the
-    SE-ratio band judges the first and the tail-shape reading (_implied_wald_shape_coverage) the
+    SE-ratio gate judges the first and the tail-shape reading (_implied_wald_shape_coverage) the
     second. The reading is the linearized N(0, 1) probability of the draws the matching places
     inside that interval.
 
@@ -3621,7 +3714,7 @@ def _implied_wald_shape_coverage(
     The tail-SHAPE reading: the coverage a nominal-95% Wald interval would keep over the
     re-solved estimates once their location and their standard deviation are matched to the
     linearization -- the part of the interval's coverage that neither the location readings nor
-    the SE-ratio band can see, for one scalar contrast.
+    the SE-ratio gate can see, for one scalar contrast.
 
     Why the SE ratio is not enough. It compares standard deviations, and a distribution can keep
     its standard deviation while changing shape: a distortion that keeps it at 1 SE while moving
@@ -3629,8 +3722,8 @@ def _implied_wald_shape_coverage(
     the mean shift, the tail-location reading and the SE ratio all quiet.
 
     How it is read. The re-solves are rescaled by SD(linearized) / SD(re-solved), which leaves a
-    change of spread to the SE-ratio band -- whose simulated null band absorbs the sampling noise
-    of a standard deviation, which no reading of the tails could -- and the interval is centered on
+    change of spread to the SE-ratio gate -- which reads that same ratio, with confidence bounds
+    for its sampling error (_se_ratio_readings) -- and the interval is centered on
     the midpoint of their 2.5%-97.5% range, which leaves where it sits to the location readings.
     The reading is the linearized N(0, 1) probability of the draws the quantile matching
     (_quantile_matching) places inside +/-1.96 around that midpoint.
@@ -3673,7 +3766,7 @@ def _implied_wald_total_coverage(
     The tail-TOTAL reading: the coverage the reported 95% Wald interval keeps over the re-solved
     estimates once their standard deviation is matched to the linearization -- where the
     interval sits and the shape of their tails counted together, their spread left to the
-    SE-ratio band -- for one scalar contrast.
+    SE-ratio gate -- for one scalar contrast.
 
     Why the two readings above are not enough. Each isolates one cause, while the levels are
     about what the causes cost together. Re-solves a little off center with tails a little heavy
@@ -3725,6 +3818,33 @@ _TAIL_READING_KEYS = (
 )
 
 
+def _direction_resamples(
+    converged_pattern: Sequence[tuple[float, int]], num_resamples: int, seed: int
+) -> list[np.ndarray]:
+    """
+    Row indices of num_resamples resamples of an ensemble's perturbations, each drawn with
+    replacement and as large as the ensemble. A perturbation is a direction, so under antithetic
+    pairing both of its signs are drawn together. Empty when fewer than two directions
+    converged: one direction cannot be resampled.
+    """
+    directions = sorted({direction for _, direction in converged_pattern})
+    direction_index = {direction: idx for idx, direction in enumerate(directions)}
+    rows_of_direction: list[list[int]] = [[] for _ in directions]
+    for row, (_, direction) in enumerate(converged_pattern):
+        rows_of_direction[direction_index[direction]].append(row)
+    row_arrays = [np.array(rows, dtype=int) for rows in rows_of_direction]
+    rng = np.random.default_rng(seed)
+    return [
+        np.concatenate(
+            [
+                row_arrays[pick]
+                for pick in rng.integers(0, len(directions), len(directions))
+            ]
+        )
+        for _ in range(num_resamples if len(directions) >= 2 else 0)
+    ]
+
+
 def _tail_coverage_readings(
     linear_rows: np.ndarray,
     resolved_rows: np.ndarray,
@@ -3738,10 +3858,8 @@ def _tail_coverage_readings(
     The three tail readings for every target, each with its one-sided upper confidence bound at
     config.confidence_level, as {"location", "location_upper", "shape", "shape_upper", "total",
     "total_upper"} -> {target: value}. The bound resamples the ensemble's perturbations with
-    replacement, config.tail_coverage_resamples times, and re-reads every reading on each
-    resample; a
-    perturbation is a direction, so under antithetic pairing both of its signs are drawn
-    together.
+    replacement, config.tail_coverage_resamples times (_direction_resamples), and re-reads every
+    reading on each resample.
 
     Why the gates judge the bound. Each reading is decided by the handful of draws beyond the
     2.5% and 97.5% points -- five on each side of the bootstrap's default 200 -- and wherever a
@@ -3758,22 +3876,9 @@ def _tail_coverage_readings(
     readings: dict[str, dict[str, float]] = {key: {} for key in _TAIL_READING_KEYS}
     linear_rows = np.asarray(linear_rows, dtype=np.float64)
     resolved_rows = np.asarray(resolved_rows, dtype=np.float64)
-    directions = sorted({direction for _, direction in converged_pattern})
-    direction_index = {direction: idx for idx, direction in enumerate(directions)}
-    rows_of_direction: list[list[int]] = [[] for _ in directions]
-    for row, (_, direction) in enumerate(converged_pattern):
-        rows_of_direction[direction_index[direction]].append(row)
-    row_arrays = [np.array(rows, dtype=int) for rows in rows_of_direction]
-    rng = np.random.default_rng(seed)
-    resamples = [
-        np.concatenate(
-            [
-                row_arrays[pick]
-                for pick in rng.integers(0, len(directions), len(directions))
-            ]
-        )
-        for _ in range(config.tail_coverage_resamples if len(directions) >= 2 else 0)
-    ]
+    resamples = _direction_resamples(
+        converged_pattern, config.tail_coverage_resamples, seed
+    )
 
     def upper_bound(values: list[float]) -> float:
         finite = np.asarray(values, dtype=np.float64)
@@ -3846,7 +3951,7 @@ def _evaluate_wald_coverage_gate(
     every requested target has both a reading and a bound. A target missing either is unjudged,
     so the gate can still fail or warn on another target but cannot pass. A missing bound means
     too few usable resamples. A missing reading is not only an unidentified SE, which the
-    SE-ratio band already holds at INDETERMINATE: _quantile_matching also rejects a constant
+    SE-ratio gate already holds at INDETERMINATE: _quantile_matching also rejects a constant
     linearized or re-solved sample -- possible with discrete multipliers and few directions --
     and a target it could not read is no more judged than one it could not bound.
     """
@@ -4119,6 +4224,495 @@ def _wald_coverage_messages(gate: dict[str, Any], tier: str) -> list[str]:
     return messages
 
 
+_SE_RATIO_READING_KEYS = ("corrected", "lower", "upper", "draw_noise")
+
+
+def _linearized_draw_se(
+    per_subject_stacks: np.ndarray,
+    bread_factored,
+    num_subjects: int,
+    L: np.ndarray,
+) -> np.ndarray:
+    """
+    The exact standard deviation of one linearized draw on each contrast, with no Monte Carlo
+    error. A draw's linear prediction is delta = B^{-1} s with s = (1/n) sum_i nu_i g_i(eta_hat),
+    so for multipliers that are independent across subjects with mean 0 and variance 1 -- every
+    distribution sample_multiplier_perturbations and sample_perturbation_directions draw from --
+    Var(L delta) = (1/n^2) sum_i (L B^{-1} g_i)(L B^{-1} g_i)^T.
+
+    When V_hat is the sandwich of this bread and these per-subject stacks, as it is in the
+    pipeline, this is the reported SE itself. It is computed rather than assumed so that the
+    SE-ratio gate still compares the re-solves against the SE the caller reported: a V_hat that
+    disagrees with its own inputs moves the gate's ratio by exactly that disagreement.
+    """
+    stacks = np.asarray(per_subject_stacks, dtype=np.float64)
+    # l B^{-1} g_i = g_i . (B^{-T} l): one transposed solve per contrast and a projection of the
+    # stacks, as check_influence_concentration does, rather than a solve per subject.
+    weights = solve_with_bread_transpose(
+        bread_factored, np.atleast_2d(np.asarray(L, dtype=np.float64)).T
+    )
+    return np.sqrt(np.sum((stacks @ weights) ** 2, axis=0)) / num_subjects
+
+
+def _se_ratio_readings(
+    linear_rows: np.ndarray,
+    resolved_rows: np.ndarray,
+    converged_pattern: Sequence[tuple[float, int]],
+    linearized_se: np.ndarray,
+    se_by_target: np.ndarray,
+    target_labels: Sequence[str],
+    config: DiagnosticConfig,
+    seed: int,
+    censored_linear_rows: np.ndarray | None = None,
+    censored_pattern: Sequence[tuple[float, int]] = (),
+) -> dict[str, dict[str, float]]:
+    """
+    The SE ratio both re-solve checks gate on, for every target: the standard deviation of the
+    re-solved draws over the reported SE, corrected for the sampling error of the draws
+    themselves, with one-sided confidence bounds at config.confidence_level, as {"corrected",
+    "lower", "upper", "draw_noise"} -> {target: value}. linear_rows and resolved_rows are the
+    converged trials; censored_linear_rows and censored_pattern are the linearized displacements
+    and (sign, direction) of the trials whose re-solve failed.
+
+    Why the raw ratio is not what is judged. SD(re-solved draws) / SE is a product:
+
+        SD(re-solved) / SD(linearized)   x   SD(linearized) / SE.
+
+    The second factor says nothing about the estimator. The linearized draws are the same
+    perturbations pushed through the linearization the sandwich is built on, so their exact
+    standard deviation is known (_linearized_draw_se; in the pipeline, the reported SE itself),
+    and their realized one differs from it only by the sampling error of this set of draws -- a
+    relative standard deviation of about 1 / sqrt(2 x draws), 7% at the bootstrap's default 100.
+    A band wide enough to absorb that error is crossed by a fixed share of exactly linear runs
+    (5% at the default confidence level, half of them on the failing side) and has little power
+    against a real excess of the same size. So the second factor is replaced by its known
+    value, which makes the linearized draws a control variate for the re-solved ones:
+
+        corrected = SD(re-solved) / SD(linearized)   x   exact SD(linearized) / SE.
+
+    Properties. Under an affine estimating equation the re-solved draws are the linearized
+    ones, so the corrected ratio equals exact SD(linearized) / SE on every ensemble and every
+    resample -- exactly 1 in the pipeline, at any number of draws. Re-solves that spread k
+    times as far as their linear predictions read k. The sampling error that remains comes
+    from how the nonlinearity varies from draw to draw, and the bounds measure it: they
+    resample the ensemble's perturbations (_direction_resamples),
+    config.tail_coverage_resamples times, and take the (1 - confidence_level) and
+    confidence_level quantiles of the resampled ratios.
+
+    Failed re-solves. The ratio is read on the converged trials, matched row for row, and
+    dropping trials can move it either way: it shrinks SD(linearized) along with
+    SD(re-solved), and when the dropped trials are large ones whose re-solves would have
+    tracked their linear predictions, the ratio of what is left goes UP. So the LOWER bound,
+    which every high-side finding is judged on, is computed on a floor instead:
+
+        floor = sqrt(sum over converged (r - mean)^2 / (N - 1))  /  SD(linearized, all N),
+
+    N counting every executed trial. Whatever the failed re-solves would have returned, the
+    full ensemble's ratio is at least this: they add nothing to the numerator, and their
+    linear predictions, which need no solve, stay in the denominator. Excluding trials
+    therefore cannot raise the lower bound, so a high-side finding on a censored ensemble
+    stands. With no failed re-solves the floor is the ratio itself. A resample's floor is
+    defined however few of its rows converged (zero with one or none), and every resample is
+    counted: the thin ones hold the smallest floors, so leaving them out would raise the
+    bound. The upper bound stays on the matched ratio, which a resample with fewer than
+    MIN_CONVERGED_TRIALS_FOR_ENSEMBLE converged rows cannot give; a low-side finding on a
+    censored ensemble is what censoring produces on its own, and the checks' status logic
+    treats it as such.
+
+    "draw_noise" is the factor divided out: realized over exact SD(linearized). Every entry is
+    NaN for a target with no identified SE; a ratio is NaN on an ensemble of fewer than
+    MIN_CONVERGED_TRIALS_FOR_ENSEMBLE rows, and a bound on one with fewer than two directions
+    or too few usable resamples.
+    """
+    readings: dict[str, dict[str, float]] = {key: {} for key in _SE_RATIO_READING_KEYS}
+    linear_rows = np.asarray(linear_rows, dtype=np.float64)
+    resolved_rows = np.asarray(resolved_rows, dtype=np.float64)
+    num_targets = len(target_labels)
+    num_converged = linear_rows.shape[0]
+    censored_pattern = list(censored_pattern)
+    if censored_pattern:
+        all_linear_rows = np.concatenate(
+            [
+                linear_rows.reshape(-1, num_targets),
+                np.asarray(censored_linear_rows, dtype=np.float64).reshape(
+                    -1, num_targets
+                ),
+            ]
+        )
+    else:
+        all_linear_rows = linear_rows
+
+    def spreads(rows: np.ndarray) -> np.ndarray:
+        if rows.shape[0] < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE:
+            return np.full(num_targets, math.nan)
+        return np.std(rows, axis=0, ddof=1)
+
+    def spread_ratios(rows: np.ndarray | slice) -> np.ndarray:
+        spread_linear = spreads(linear_rows[rows])
+        spread_resolved = spreads(resolved_rows[rows])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(
+                spread_linear > 0, spread_resolved / spread_linear, math.nan
+            )
+
+    def floor_ratios(converged_rows: np.ndarray, all_rows: np.ndarray) -> np.ndarray:
+        # The least the ratio over all_rows can be, whatever its failed re-solves would have
+        # returned (see the docstring). Defined however few of all_rows converged -- zero with
+        # one or none -- and those resamples must be counted: they hold the smallest floors,
+        # and leaving them out would raise the bound.
+        if all_rows.size < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE:
+            return np.full(num_targets, math.nan)
+        resolved = resolved_rows[converged_rows]
+        squared_deviations = (
+            np.sum((resolved - resolved.mean(axis=0)) ** 2, axis=0)
+            if resolved.shape[0] > 1
+            else np.zeros(num_targets)
+        )
+        spread_linear = spreads(all_linear_rows[all_rows])
+        spread_resolved = np.sqrt(squared_deviations / (all_rows.size - 1))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(
+                spread_linear > 0, spread_resolved / spread_linear, math.nan
+            )
+
+    def bound(values: np.ndarray, quantile: float) -> float:
+        finite = values[np.isfinite(values)]
+        if finite.size < max(2, values.size // 2):
+            return math.nan
+        return float(np.quantile(finite, quantile))
+
+    ratios = spread_ratios(slice(None))
+    # Directions are resampled from every executed trial, so a resample carries its share of
+    # the failed re-solves. Converged rows come first in the combined pattern.
+    resampled_matched, resampled_floor = [], []
+    for rows in _direction_resamples(
+        [*converged_pattern, *censored_pattern], config.tail_coverage_resamples, seed
+    ):
+        converged_rows = rows[rows < num_converged] if censored_pattern else rows
+        matched = spread_ratios(converged_rows)
+        resampled_matched.append(matched)
+        resampled_floor.append(
+            floor_ratios(converged_rows, rows) if censored_pattern else matched
+        )
+    resampled = np.array(resampled_matched, dtype=np.float64).reshape(-1, num_targets)
+    resampled_floors = np.array(resampled_floor, dtype=np.float64).reshape(
+        -1, num_targets
+    )
+    realized_linear = spreads(linear_rows)
+    lower_quantile = 1.0 - config.confidence_level
+    for idx, label in enumerate(target_labels):
+        se, exact = float(se_by_target[idx]), float(linearized_se[idx])
+        identified = se > 0 and exact > 0 and math.isfinite(se) and math.isfinite(exact)
+        # exact SD(linearized) / SE: 1 whenever V_hat is the sandwich of these inputs.
+        to_reported = exact / se if identified else math.nan
+        readings["corrected"][label] = float(ratios[idx] * to_reported)
+        readings["lower"][label] = bound(
+            resampled_floors[:, idx] * to_reported, lower_quantile
+        )
+        readings["upper"][label] = bound(
+            resampled[:, idx] * to_reported, config.confidence_level
+        )
+        readings["draw_noise"][label] = (
+            float(realized_linear[idx] / exact) if identified else math.nan
+        )
+    return readings
+
+
+def _no_se_ratio_readings(target_labels: Sequence[str]) -> dict[str, dict[str, float]]:
+    """_se_ratio_readings' shape for an ensemble too thin to read: NaN everywhere."""
+    return {
+        key: dict.fromkeys(target_labels, math.nan) for key in _SE_RATIO_READING_KEYS
+    }
+
+
+def wald_coverage_at_se_ratio(se_ratio: float) -> float:
+    """
+    Coverage of a nominal-95% Wald interval when the estimate is centered and normal with a
+    standard deviation se_ratio times the reported SE: 2 Phi(1.96 / se_ratio) - 1. The spread
+    counterpart of wald_coverage_at_bias -- 0.940 at 1.044, 0.921 at 1.116, 0.979 at 0.849.
+    """
+    if math.isnan(se_ratio):
+        return math.nan
+    if not se_ratio > 0:
+        return 1.0
+    return 2.0 * _standard_normal_cdf(_WALD_Z / se_ratio) - 1.0
+
+
+def _se_ratio_at_wald_coverage(coverage: float) -> float:
+    """
+    wald_coverage_at_se_ratio's inverse: the SE ratio that leaves a nominal-95% Wald interval
+    this coverage, 1.96 / Phi^{-1}((1 + coverage) / 2). 0 for a coverage of 1 or more, which no
+    positive ratio reaches, and infinity for one of 0 or less.
+
+    (1 + coverage) / 2 rounds at both ends of the range: to 1/2 for a coverage under about
+    2e-16, where the quantile is 0 and the division fails, and to 1 for a coverage within 1e-16
+    of 1, where the quantile is undefined. A failing floor of 10.2 SE stands for a coverage of
+    1.1e-16 and reached the first case. So within 1e-4 of either end it is not formed:
+
+      - near 0, the quantile's series at 1/2: with t = sqrt(2 pi) coverage / 2,
+        Phi^{-1}(1/2 + coverage / 2) = t + t^3 / 6 + 7 t^5 / 120 + ..., cut after the second
+        term, which at the hand-over is off by 1 part in 1e16;
+      - near 1, the upper quantile by symmetry, -Phi^{-1}((1 - coverage) / 2), whose argument
+        is exact there.
+
+    In between the direct form stands, so the limits at any ordinary setting are unchanged.
+    """
+    if not coverage < 1.0:
+        return 0.0
+    if not coverage > 0.0:
+        return math.inf
+    if coverage < 1e-4:
+        t = math.sqrt(2.0 * math.pi) * 0.5 * coverage
+        quantile = t + t**3 / 6.0
+    elif 1.0 - coverage < 1e-4:
+        quantile = -statistics.NormalDist().inv_cdf(0.5 * (1.0 - coverage))
+    else:
+        quantile = statistics.NormalDist().inv_cdf(0.5 + 0.5 * coverage)
+    return _WALD_Z / quantile
+
+
+def _se_ratio_limits(config: DiagnosticConfig) -> tuple[float, float, float]:
+    """
+    The SE-ratio gate's (conservative, warn, fail) limits on the corrected ratio. Warn and fail
+    are the ratios that leave a 95% Wald interval the coverage a rigid displacement by each
+    mean-shift floor leaves -- the tail-coverage gates' two levels (_wald_coverage_levels):
+    1.044 for 0.940 and 1.116 for 0.921 at the defaults. The conservative limit is the ratio at
+    which the interval over-covers by as much as the failing level under-covers: 0.849, for
+    0.979. So every gate that reads the interval holds it to one standard -- about 1 point of
+    coverage lost to warn, about 3 to fail -- and the conservative call asks for about 3 points
+    the other way.
+
+    The warn limit is never above the fail limit. Nothing stops a config from putting the
+    failing floor under the warning one (mean_shift_tolerance_se=0.10 beside the default
+    warning floor of 0.30 gives a fail limit of 1.005 under a warn limit of 1.044). The failing
+    floor is then the only one with anything to say, and the warn limit is the fail limit: the
+    gate fails at the limit the config asked for, a failed target is a warned one as for any
+    setting, and every reader of the warn limit -- the gate, its messages and summary rows, and
+    the rule for the bootstrap's second pass -- sees the limit that is in force.
+    """
+    warn_level = wald_coverage_at_bias(config.mean_shift_warn_tolerance_se)
+    fail_level = wald_coverage_at_bias(config.mean_shift_tolerance_se)
+    nominal = wald_coverage_at_bias(0.0)
+    fail_limit = _se_ratio_at_wald_coverage(fail_level)
+    return (
+        _se_ratio_at_wald_coverage(2.0 * nominal - fail_level),
+        min(_se_ratio_at_wald_coverage(warn_level), fail_limit),
+        fail_limit,
+    )
+
+
+def _evaluate_se_ratio_gate(
+    readings: dict[str, dict[str, float]], config: DiagnosticConfig
+) -> dict[str, Any]:
+    """
+    The SE-ratio gate shared by both re-solve checks, returned as the check's metrics for it. It
+    judges each target's corrected ratio (_se_ratio_readings) against the three limits
+    (_se_ratio_limits):
+
+      se_ratio_warned        the lower confidence bound is above the warn limit: with
+                             confidence, the reported SE is understated by enough to cost about
+                             a point of coverage.
+      se_ratio_failed        the lower confidence bound is above the fail limit: with
+                             confidence, the understatement costs more than ~3 points. Failed
+                             implies warned, as for every two-tier gate.
+      se_ratio_conservative  the upper confidence bound is below the conservative limit: with
+                             confidence, the reported SE is overstated by enough to over-cover
+                             by ~3 points.
+
+    Why every finding is judged at its bound. A finding should belong to the dataset, not to
+    the set of draws. Failing on the ratio itself once the bound had cleared the warn limit
+    was measured and dropped: on 200 simulated deployments of the two-cohort design at
+    n = 1,000, each re-read on 40 independent ensembles, none had a long-run ratio above the
+    fail limit, yet that rule failed 17 of the 8,000 runs, every one on a deployment it
+    passed on most other ensembles. Judged at the bound it failed none. The price is power at
+    a given number of draws: a true ratio of 1.16 fails on 28% of ensembles of 100 antithetic
+    pairs where the other rule failed 88%, and the rest carry the warning and its CAVEAT line
+    (ADR 0002, addendum of 2027-01-01). The bootstrap buys that power back with draws: a first
+    pass that reports a finding, or estimates a ratio past a limit, is continued to 400 pairs,
+    where 1.16 fails on 85% (check_multiplier_bootstrap_in_passes).
+
+    Under an affine estimating equation the ratio and both bounds are exactly
+    exact SD(linearized) / SE -- 1 in the pipeline -- so nothing fires at any number of draws.
+
+    The gate is evaluable only when every requested target has a ratio and both bounds: a
+    target missing any of them (se_ratio_unjudged_targets) leaves the gate able to fire on
+    another target but not to pass. se_ratio_highest_target is the target the high-side
+    findings quote, the highest ratio among those that failed, else warned, else were judged;
+    se_ratio_lowest_target the lowest ratio among those called conservative, else judged. Both
+    are "" when no target was judged.
+    """
+    conservative_limit, warn_limit, fail_limit = _se_ratio_limits(config)
+    corrected, lowers, uppers = (
+        readings["corrected"],
+        readings["lower"],
+        readings["upper"],
+    )
+    judged = [
+        label
+        for label in corrected
+        if not (
+            math.isnan(corrected[label])
+            or math.isnan(lowers[label])
+            or math.isnan(uppers[label])
+        )
+    ]
+    warned = [label for label in judged if lowers[label] > warn_limit]
+    failed = [label for label in warned if lowers[label] > fail_limit]
+    conservative = [label for label in judged if uppers[label] < conservative_limit]
+    highest_among = failed or warned or judged
+    lowest_among = conservative or judged
+    return {
+        "se_ratio_corrected_by_target": dict(corrected),
+        "se_ratio_corrected_lower_by_target": dict(lowers),
+        "se_ratio_corrected_upper_by_target": dict(uppers),
+        "se_ratio_draw_noise_by_target": dict(readings["draw_noise"]),
+        "se_ratio_conservative_limit": conservative_limit,
+        "se_ratio_warn_limit": warn_limit,
+        "se_ratio_fail_limit": fail_limit,
+        "se_ratio_confidence_level": config.confidence_level,
+        "se_ratio_highest_target": max(highest_among, key=corrected.__getitem__)
+        if highest_among
+        else "",
+        "se_ratio_lowest_target": min(lowest_among, key=corrected.__getitem__)
+        if lowest_among
+        else "",
+        "se_ratio_unjudged_targets": [
+            label for label in corrected if label not in judged
+        ],
+        "se_ratio_gate_evaluable": bool(corrected) and len(judged) == len(corrected),
+        "se_ratio_warned": bool(warned),
+        "se_ratio_failed": bool(failed),
+        "se_ratio_conservative": bool(conservative),
+    }
+
+
+def _se_ratio_criteria(
+    gate: dict[str, Any],
+    numerator: str,
+    *,
+    conservative_severity: str = "warn",
+    conservative_excused: bool = False,
+) -> list[CriterionResult]:
+    """
+    The SE-ratio gate's summary rows: its failing and warning tiers on the high side, like
+    _mean_shift_criteria's two, and its conservative call on the low side. Each value quotes
+    the corrected ratio of the target that decides the row and the bound the gate judged.
+    `numerator` names the draws ("bootstrap", "re-solved"). The exact check fails on the low
+    side where the bootstrap warns (conservative_severity), and excuses it when failed
+    re-solves could have produced it (conservative_excused).
+    """
+    evaluable = gate["se_ratio_gate_evaluable"]
+    confidence = gate["se_ratio_confidence_level"]
+    unjudged = gate["se_ratio_unjudged_targets"]
+    not_judged = f"; not judged on {', '.join(unjudged)}" if unjudged else ""
+    warn_limit = gate["se_ratio_warn_limit"]
+    ratio = f"{numerator}/sandwich SE ratio"
+
+    def value(target_key: str, bound_key: str, extreme: str, side: str) -> str:
+        target = gate[target_key]
+        if not target:
+            return "not evaluable on this ensemble"
+        return (
+            f"{extreme} {gate['se_ratio_corrected_by_target'][target]:.3g} ({target}); "
+            f"{side} {gate[bound_key][target]:.3g}{not_judged}"
+        )
+
+    def outcome(fired: bool) -> bool | None:
+        # A measured exceedance shows as one whether or not every target could be judged; "not
+        # evaluated" is only for a comparison that neither concluded nor found one.
+        if fired:
+            return False
+        return True if evaluable else None
+
+    high_value = value(
+        "se_ratio_highest_target",
+        "se_ratio_corrected_lower_by_target",
+        "highest",
+        "at least",
+    )
+    low_value = value(
+        "se_ratio_lowest_target",
+        "se_ratio_corrected_upper_by_target",
+        "lowest",
+        "at most",
+    )
+    if conservative_excused and gate["se_ratio_conservative"]:
+        low_value += " (below the limit, but excused: failed re-solves bias it down)"
+    return [
+        CriterionResult(
+            description=(
+                f"no {ratio} whose {confidence:.0%} lower confidence bound is above "
+                f"{gate['se_ratio_fail_limit']:.3g} once the sampling error of the draws "
+                "themselves is divided out (above it, the sandwich SE is understated by "
+                "enough to cost more than ~3 points of coverage)"
+            ),
+            value=high_value,
+            ok=outcome(gate["se_ratio_failed"]),
+        ),
+        CriterionResult(
+            description=(
+                f"no {ratio} whose {confidence:.0%} lower confidence bound is above "
+                f"{warn_limit:.3g} (above it, the sandwich SE is understated by enough to "
+                "cost about a point of coverage)"
+            ),
+            value=high_value,
+            ok=outcome(gate["se_ratio_warned"]),
+            severity="warn",
+        ),
+        CriterionResult(
+            description=(
+                f"no {ratio} whose {confidence:.0%} upper confidence bound is below "
+                f"{gate['se_ratio_conservative_limit']:.3g} (below it, the sandwich SE is "
+                "likely conservative)"
+            ),
+            value=low_value,
+            ok=outcome(gate["se_ratio_conservative"] and not conservative_excused),
+            severity=conservative_severity,
+        ),
+    ]
+
+
+def _se_ratio_messages(gate: dict[str, Any], numerator: str, finding: str) -> list[str]:
+    """
+    The SE-ratio gate's finding for both re-solve checks, as zero or one sentence: `finding` is
+    "failure" or "warning" for the high side at that tier, "conservative" for the low side.
+    """
+    confidence = gate["se_ratio_confidence_level"]
+    corrected = gate["se_ratio_corrected_by_target"]
+    lead = f"{numerator.capitalize()} SE is"
+    divided_out = "once the sampling error of the draws themselves is divided out"
+    if finding == "conservative":
+        target = gate["se_ratio_lowest_target"]
+        if not (gate["se_ratio_conservative"] and target):
+            return []
+        return [
+            f"{lead} {corrected[target]:.3g} times the sandwich SE on {target} {divided_out} "
+            f"(at most {gate['se_ratio_corrected_upper_by_target'][target]:.3g} at "
+            f"{confidence:.0%} confidence, below its conservative limit "
+            f"{gate['se_ratio_conservative_limit']:.3g}): the sandwich SE is likely "
+            "overstated (conservative) on this dataset."
+        ]
+    target = gate["se_ratio_highest_target"]
+    if not (
+        gate["se_ratio_failed" if finding == "failure" else "se_ratio_warned"]
+        and target
+    ):
+        return []
+    lower = gate["se_ratio_corrected_lower_by_target"][target]
+    limit = (
+        f"failure limit {gate['se_ratio_fail_limit']:.3g}"
+        if finding == "failure"
+        else f"warning limit {gate['se_ratio_warn_limit']:.3g}"
+    )
+    judged = f"at least {lower:.3g} at {confidence:.0%} confidence, above its {limit}"
+    return [
+        f"{lead} {corrected[target]:.3g} times the sandwich SE on {target} {divided_out} "
+        f"({judged}): the sandwich SE is likely understated (anticonservative) on this "
+        "dataset, and a 95% Wald interval that much too narrow would cover about "
+        f"{wald_coverage_at_se_ratio(corrected[target]):.1%}."
+    ]
+
+
 def check_exact_nonlinear_perturbations(
     g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
     eta_hat: jnp.ndarray,
@@ -4136,9 +4730,16 @@ def check_exact_nonlinear_perturbations(
 ) -> CheckResult:
     """
     Section 4/6: solves the exact nonlinear perturbation for each of num_exact_directions
-    (paired +/- when configured), reports a^{NL}_{j,l}, generalized-eigenvalue SE-ratios, mean
-    shift, tail coverage, quantile shift, and Clopper-Pearson upper bounds on
-    failure/branch-change fractions.
+    (paired +/- when configured), reports a^{NL}_{j,l}, SE ratios, mean shift, tail coverage,
+    quantile shift, and Clopper-Pearson upper bounds on failure/branch-change fractions.
+
+    The SE comparison is the multiplier bootstrap's: each target's re-solved/sandwich SE ratio
+    with the sampling error of the directions themselves divided out, judged at its confidence
+    bounds (_se_ratio_readings, _evaluate_se_ratio_gate). Confidently wider than the warn limit
+    is a WARNING, and confidently wider than the fail limit a FAILED; confidently
+    narrower than the conservative limit is a FAILED here too, unless failed re-solves could
+    have produced it. The joint generalized-eigenvalue se_ratios and the range they fall in
+    by chance are still reported, for reading, and are no longer what the status is decided on.
 
     The ensemble may be shorter than the plan: the sequential early stop (see
     _starvation_early_stop_reached) abandons the remaining directions once no completion of the
@@ -4182,6 +4783,10 @@ def check_exact_nonlinear_perturbations(
     num_divergence_aborts = 0
 
     converged_pattern: list[tuple[float, int]] = []
+    # The failed trials' linearized displacements, which need no solve: the SE-ratio gate's
+    # lower bound keeps them in its denominator (see _se_ratio_readings).
+    censored_pattern: list[tuple[float, int]] = []
+    censored_linear_rows: list[np.ndarray] = []
     num_planned_trials = num_directions * len(signs)
     early_stop_reason = ""
 
@@ -4228,6 +4833,8 @@ def check_exact_nonlinear_perturbations(
             # Non-convergence is still fully accounted for via root_failure_fraction and the
             # status logic below -- exclusion never hides it.
             if not solved["converged"]:
+                censored_pattern.append((sign, j))
+                censored_linear_rows.append(L @ delta_lin)
                 continue
             converged_pattern.append((sign, j))
             z_linear_rows.append(L @ delta_lin)
@@ -4318,6 +4925,18 @@ def check_exact_nonlinear_perturbations(
             config,
             config.random_seed + 17,
         )
+        se_ratio_readings = _se_ratio_readings(
+            z_linear,
+            z_nonlinear,
+            converged_pattern,
+            _linearized_draw_se(per_subject_stacks, bread_factored, num_subjects, L),
+            se_l,
+            target_labels,
+            config,
+            config.random_seed + 23,
+            censored_linear_rows=np.array(censored_linear_rows),
+            censored_pattern=censored_pattern,
+        )
     else:
         se_ratios = np.full(V_L_lin.shape[0], math.nan)
         b_L = math.nan
@@ -4326,15 +4945,18 @@ def check_exact_nonlinear_perturbations(
             label: dict.fromkeys(_TAIL_SHIFT_KEYS, math.nan) for label in target_labels
         }
         tail_readings = _no_tail_coverage_readings(target_labels)
+        se_ratio_readings = _no_se_ratio_readings(target_labels)
         warnings_list.append(
             f"Only {num_converged} of {num_trials} exact perturbation solves converged -- "
             "too few for any ensemble statistic; the check is INDETERMINATE."
         )
 
-    # The se_ratios gate is judged against a simulated finite-J null band for the exact
-    # converged (sign, direction) pattern, NOT a fixed tolerance: at any practical number of
-    # directions the min/max generalized eigenvalue carries substantial sampling noise under
-    # perfect linearity (see the num_null_band_samples comment on DiagnosticConfig).
+    # The simulated finite-J null for the exact converged (sign, direction) pattern. It supplies
+    # the mean-shift gate's null quantile and the range the joint se_ratios fall in from the
+    # sampling error of the directions alone -- at any practical number of directions the
+    # min/max generalized eigenvalue carries substantial sampling noise under perfect linearity
+    # (see the num_null_band_samples comment on DiagnosticConfig). That range is reported with
+    # se_ratios for reading them; it is not what the SE comparison is judged against.
     null_bands = _simulate_perturbation_null_bands(
         converged_pattern,
         V_L_lin.shape[0],
@@ -4342,32 +4964,24 @@ def check_exact_nonlinear_perturbations(
         config.random_seed + 5,
         config.num_null_band_samples,
     )
-    # The band itself is unavailable only when the converged pattern is too thin to simulate;
-    # se_ratios are separately unavailable when the generalized eigenproblem failed (a singular
-    # V_L_lin). Either way the gate is UNEVALUABLE, which the status logic below turns into
-    # INDETERMINATE -- never into a pass.
-    se_ratio_band_available = not math.isnan(
-        null_bands["se_ratio_lower"]
-    ) and not math.isnan(null_bands["se_ratio_upper"])
-    evaluable_se_ratios = se_ratios[np.isfinite(se_ratios)]
-    se_ratio_band_evaluable = (
-        se_ratios.size > 0
-        and evaluable_se_ratios.size == se_ratios.size
-        and se_ratio_band_available
-    )
-    se_ratio_above = bool(
-        se_ratio_band_available
-        and evaluable_se_ratios.size > 0
-        and float(np.max(evaluable_se_ratios)) > null_bands["se_ratio_upper"]
-    )
-    se_ratio_below = bool(
-        se_ratio_band_available
-        and evaluable_se_ratios.size > 0
-        and float(np.min(evaluable_se_ratios)) < null_bands["se_ratio_lower"]
-    )
-    se_ratio_ok = (
-        (not se_ratio_above and not se_ratio_below) if se_ratio_band_evaluable else None
-    )
+    # The SE comparison is the gate the bootstrap uses: each target's re-solved/sandwich SE
+    # ratio with the directions' own sampling error divided out, judged at its confidence
+    # bounds (_se_ratio_readings, _evaluate_se_ratio_gate). A target with no identified variance
+    # or too few directions to bound leaves the gate UNEVALUABLE, which the status logic below
+    # turns into INDETERMINATE -- never into a pass.
+    se_ratio_gate = _evaluate_se_ratio_gate(se_ratio_readings, config)
+    se_ratio_gate_evaluable = se_ratio_gate["se_ratio_gate_evaluable"]
+    se_ratio_above = se_ratio_gate["se_ratio_failed"]
+    se_ratio_warned = se_ratio_gate["se_ratio_warned"]
+    se_ratio_below = se_ratio_gate["se_ratio_conservative"]
+    # A finding on any judged target is a measured one, whether or not a sibling target could
+    # be judged; only a quiet gate needs every target judged before it may read as within
+    # tolerance.
+    se_ratio_ok: bool | None
+    if se_ratio_warned or se_ratio_below:
+        se_ratio_ok = False
+    else:
+        se_ratio_ok = True if se_ratio_gate_evaluable else None
 
     mean_shift_null_upper = _mean_shift_null_upper(
         null_bands,
@@ -4403,10 +5017,10 @@ def check_exact_nonlinear_perturbations(
     wald_coverage_warned = tail_location_warned or tail_width_warned
     wald_coverage_failed = tail_location_failed or tail_width_failed
 
-    # An ABOVE-band se_ratio on the converged subset is trustworthy under censoring (the
-    # excluded directions are the hardest, so exclusion biases the spread DOWN); a BELOW-band
-    # ratio on a censored subset is exactly what that censoring produces on its own, so it only
-    # counts as a failure when the solver is healthy.
+    # An SE ratio confidently above its failing limit is trustworthy under censoring: its lower
+    # bound is computed on a floor that excluded re-solves cannot raise (_se_ratio_readings).
+    # One below its conservative limit on a censored subset is exactly what that censoring
+    # produces on its own, so it only counts as a failure when the solver is healthy.
     se_ratio_failed = se_ratio_above or (se_ratio_below and not solver_unhealthy)
     gates_failed = se_ratio_failed
     quantile_shift_failed = False
@@ -4424,7 +5038,7 @@ def check_exact_nonlinear_perturbations(
 
     # Which gate(s) actually produced this run's status, recorded for _derive_verdict so it can
     # tell a LOCATION finding (mean shift, tail-location reading: the estimate is off center;
-    # the reported variance is untouched and may have just passed its own band) from a VARIANCE
+    # the reported variance is untouched and may have just passed its own gate) from a VARIANCE
     # finding (se_ratios, quantile shifts, the tail-shape reading: the interval's width does not
     # fit the re-solves) without re-deriving any of the logic above. A
     # consumer reading an older pickled report finds these keys absent, which _derive_verdict
@@ -4455,6 +5069,8 @@ def check_exact_nonlinear_perturbations(
         name
         for name, fired in (
             ("se_ratio_below", se_ratio_below and solver_unhealthy),
+            # The warning tier of the high side: a WIDTH finding, like wald_width's.
+            ("se_ratio_above", se_ratio_warned and not se_ratio_above),
             ("mean_shift", mean_shift_warned and not mean_shift_failed),
             ("wald_coverage", tail_location_warned and not tail_location_failed),
             ("wald_width", tail_width_warned and not tail_width_failed),
@@ -4462,18 +5078,18 @@ def check_exact_nonlinear_perturbations(
         if fired
     ]
     # Whether the SE comparison reached a conclusion AND passed: a healthy solver, every target's
-    # ratio evaluable and inside its band, no quantile shift, no tail-shape finding (either one
+    # ratio judged and inside its limits, no quantile shift, no tail-shape finding (either one
     # says the interval's width does not fit the re-solves, whatever their standard deviation
     # did). The drivers cannot say this -- an
-    # unhealthy solver or an unevaluable band records no driver at all -- yet it is exactly what
+    # unhealthy solver or an unevaluable gate records no driver at all -- yet it is exactly what
     # the location caveat asserts ("the reported VARIANCE was confirmed"), so it is recorded
     # here rather than re-derived from the status, which for a location-only FAILED says nothing
     # about it either way.
     variance_confirmed = bool(
         not solver_unhealthy
         and num_converged >= MIN_CONVERGED_TRIALS_FOR_ENSEMBLE
-        and se_ratio_band_evaluable
-        and not se_ratio_above
+        and se_ratio_gate_evaluable
+        and not se_ratio_warned
         and not se_ratio_below
         and not quantile_shift_failed
         and not tail_width_warned
@@ -4513,7 +5129,7 @@ def check_exact_nonlinear_perturbations(
             "but that subset is optimistically selected."
         )
     elif not (
-        se_ratio_band_evaluable
+        se_ratio_gate_evaluable
         and mean_shift_gate_evaluable
         and wald_coverage_gate_evaluable
     ):
@@ -4522,7 +5138,7 @@ def check_exact_nonlinear_perturbations(
         unevaluable = [
             name
             for name, ok in (
-                ("se_ratios", se_ratio_band_evaluable),
+                ("se_ratio", se_ratio_gate_evaluable),
                 ("mean_shift", mean_shift_gate_evaluable),
                 ("wald_coverage", wald_coverage_gate_evaluable),
             )
@@ -4531,13 +5147,15 @@ def check_exact_nonlinear_perturbations(
         status = CheckStatuses.INDETERMINATE
         warnings_list.append(
             f"Distortion gate(s) {', '.join(unevaluable)} could not be evaluated on this "
-            "ensemble (typically a singular target covariance), so no comparison against their "
-            "null bands was performed; the check is INDETERMINATE rather than passed."
+            "ensemble (typically a target with no identified variance, or too few converged "
+            "directions), so no comparison was performed; the check is INDETERMINATE rather "
+            "than passed."
         )
-    elif mean_shift_warned or wald_coverage_warned:
-        # Every spread gate passed and the solver is healthy: the only finding is that the
-        # re-solved estimates sit off center by enough to cost a point of coverage but not
-        # enough to invalidate the interval. WARNING, not FAILED -- see _evaluate_mean_shift_gate.
+    elif se_ratio_warned or mean_shift_warned or wald_coverage_warned:
+        # No gate failed and the solver is healthy: the only findings are at the warning tier
+        # -- the re-solved estimates sit off center, or spread a little wider than the reported
+        # SE, by enough to cost a point of coverage but not enough to invalidate the interval.
+        # WARNING, not FAILED -- see _evaluate_mean_shift_gate.
         status = CheckStatuses.WARNING
         if mean_shift_warned:
             warnings_list.append(
@@ -4553,6 +5171,16 @@ def check_exact_nonlinear_perturbations(
     else:
         status = CheckStatuses.PASSED
 
+    warnings_list.extend(_se_ratio_messages(se_ratio_gate, "re-solved", "failure"))
+    # The warning tier's message is the run's only statement of a measured width finding, so it
+    # is reported whatever decided the status -- another gate's failure, an unhealthy solver or
+    # an unjudged sibling target -- as warning_drivers records it.
+    if se_ratio_warned and not se_ratio_above:
+        warnings_list.extend(_se_ratio_messages(se_ratio_gate, "re-solved", "warning"))
+    if se_ratio_below and not solver_unhealthy:
+        warnings_list.extend(
+            _se_ratio_messages(se_ratio_gate, "re-solved", "conservative")
+        )
     if mean_shift_failed:
         warnings_list.append(
             _mean_shift_message(
@@ -4567,12 +5195,16 @@ def check_exact_nonlinear_perturbations(
             label: _quantile_summary(np.array(values))
             for label, values in a_nl_by_target.items()
         },
+        # The joint generalized-eigenvalue ratios and the range the directions' sampling error
+        # alone gives them, for reading; the SE comparison's own statistic and findings are the
+        # se_ratio_* keys of se_ratio_gate, and se_ratios_within_tolerance is its outcome.
         "se_ratios": se_ratios.tolist(),
         "se_ratios_within_tolerance": se_ratio_ok,
         "se_ratio_null_band": [
             null_bands["se_ratio_lower"],
             null_bands["se_ratio_upper"],
         ],
+        **se_ratio_gate,
         "mean_shift_se": b_L,
         "mean_shift_null_upper": mean_shift_null_upper,
         "mean_shift_warn_threshold": mean_shift_warn_threshold,
@@ -4604,10 +5236,10 @@ def check_exact_nonlinear_perturbations(
         "domain_failure_upper_bound": domain_failure_upper_bound,
     }
 
-    # Per-criterion outcomes. Guards mirror the status logic: an empty evaluable_se_ratios or a
-    # NaN mean-shift gate reads [not evaluated], never a NaN posing as a measurement; a
-    # below-band SE ratio while the solver is unhealthy does not fail (the excluded directions
-    # bias the spread down), so that criterion is excused rather than marked [fail].
+    # Per-criterion outcomes. Guards mirror the status logic: an unjudged SE ratio or a NaN
+    # mean-shift gate reads [not evaluated], never a NaN posing as a measurement; an SE ratio
+    # below its conservative limit while the solver is unhealthy does not fail (the excluded
+    # directions bias the spread down), so that criterion is excused rather than marked [fail].
     def _worst_tail_shift(key: str) -> float:
         values = [
             abs(shifts[key])
@@ -4631,18 +5263,6 @@ def check_exact_nonlinear_perturbations(
                 "a displacement, judged by the mean-shift and tail-coverage rows, not "
                 "here)"
             )
-    se_ratio_excused = se_ratio_below and solver_unhealthy
-    if se_ratio_band_evaluable:
-        se_ratio_value = (
-            f"{float(np.min(evaluable_se_ratios)):.3g} to "
-            f"{float(np.max(evaluable_se_ratios)):.3g}"
-        )
-        if se_ratio_excused and not se_ratio_above:
-            se_ratio_value += (
-                " (below the band, but excused: failed re-solves bias it down)"
-            )
-    else:
-        se_ratio_value = "not evaluable on this ensemble"
     criteria = [
         CriterionResult(
             description=(
@@ -4668,18 +5288,11 @@ def check_exact_nonlinear_perturbations(
             # the target: at that point the fragility is measured, not merely unresolved.
             severity="fail" if solver_confirmed_unhealthy else "indeterminate",
         ),
-        CriterionResult(
-            description=(
-                "every re-solved/linear SE ratio inside "
-                f"{null_bands['se_ratio_lower']:.3g}-{null_bands['se_ratio_upper']:.3g}, "
-                "the range expected if nothing were wrong"
-            ),
-            value=se_ratio_value,
-            ok=(
-                not (se_ratio_above or (se_ratio_below and not solver_unhealthy))
-                if se_ratio_band_evaluable
-                else None
-            ),
+        *_se_ratio_criteria(
+            se_ratio_gate,
+            "re-solved",
+            conservative_severity="fail",
+            conservative_excused=solver_unhealthy,
         ),
         *_mean_shift_criteria(
             b_L,
@@ -4714,8 +5327,9 @@ def check_exact_nonlinear_perturbations(
 ###############################################################################
 # Section 4b: frozen-score multiplier bootstrap. Reuses the continuation machinery above, but
 # with empirically-weighted score draws instead of Gaussian direction probes, and with a
-# self-calibrating verdict: bootstrap-vs-sandwich SE ratios judged against their own simulated
-# finite-draw null band. See the multiplier_bootstrap comment on DiagnosticConfig.
+# verdict that needs no tolerance of its own: bootstrap-vs-sandwich SE ratios with the sampling
+# error of the draws themselves divided out (_se_ratio_readings). See the multiplier_bootstrap
+# comment on DiagnosticConfig.
 ###############################################################################
 
 
@@ -4776,11 +5390,15 @@ def check_multiplier_bootstrap(
     """
     Solves the estimating equation under num_bootstrap_draws frozen-score multiplier
     perturbations (paired +/- when configured) and compares the resulting bootstrap SE per
-    target against the adjusted sandwich's SE. Per-target ratios outside a simulated
-    finite-draw null band mean the nonlinearly-solved sampling distribution disagrees with the
-    sandwich's linearization: wider -> FAILED (the sandwich SE is understated -- the
-    anticonservative direction), narrower -> WARNING (overstated -- the conservative direction,
-    the blow-up phenomenon of docs/adr/0002). The mean shift of the re-solved estimates is a
+    target against the adjusted sandwich's SE. The ratio that is judged has the sampling error
+    of the draws themselves divided out (_se_ratio_readings): it is exactly 1 when the
+    estimating equation is affine, at any number of draws, so a ratio away from 1 means the
+    nonlinearly-solved sampling distribution disagrees with the sandwich's linearization.
+    Confidently wider than the warn limit -> WARNING, a width finding that leaves the verdict
+    CERTIFIED with a caveat; confidently wider than the fail limit -> FAILED (the sandwich SE is
+    understated -- the anticonservative direction); confidently narrower than the conservative
+    limit -> WARNING (overstated -- the conservative direction, the blow-up phenomenon of
+    docs/adr/0002). See _evaluate_se_ratio_gate. The mean shift of the re-solved estimates is a
     LOCATION gate: it judges where the interval sits rather than its width. Two tail-coverage
     gates read the re-solves' tails directly, each at an upper confidence bound: the
     tail-LOCATION reading (_implied_wald_coverage), the coverage an interval sized to their
@@ -4788,10 +5406,14 @@ def check_multiplier_bootstrap(
     (_implied_wald_shape_coverage), the coverage +/-1.96 SE keeps at their standard deviation
     and center, is a WIDTH gate -- the case the SE ratio, reading only their standard deviation,
     can pass. Each gate warns at ~1 coverage point and fails at ~3. A run that fails only
-    location findings is NOT_CERTIFIED, not INVALID; a tail-shape failure is INVALID, like an
-    above-band SE ratio.
+    location findings is NOT_CERTIFIED, not INVALID; a tail-shape failure is INVALID, like a
+    failing SE ratio.
     A high non-convergence rate across draws is itself evidence of solver-level fragility
     under resampling-scale perturbations -> INDETERMINATE.
+
+    This is ONE pass, at config.num_bootstrap_draws. The suite calls
+    check_multiplier_bootstrap_in_passes, which runs it again at
+    config.num_bootstrap_confirmation_draws when the first pass's draws leave a question open.
 
     The ensemble may be shorter than the plan: the sequential early stop (see
     _starvation_early_stop_reached) abandons the remaining draws once no completion of the
@@ -4834,6 +5456,10 @@ def check_multiplier_bootstrap(
     # tail-coverage gate matches the two samples quantile by quantile.
     z_linear_rows: list[np.ndarray] = []
     converged_pattern: list[tuple[float, int]] = []
+    # The failed trials' linearized displacements, for the SE-ratio gate's lower bound (see
+    # _se_ratio_readings).
+    censored_pattern: list[tuple[float, int]] = []
+    censored_linear_rows: list[np.ndarray] = []
     convergence_flags: list[bool] = []
     nonfinite_flags: list[bool] = []
     num_divergence_aborts = 0
@@ -4939,6 +5565,8 @@ def check_multiplier_bootstrap(
             nonfinite_flags.append(solved["nonfinite_encountered"])
             num_divergence_aborts += int(solved["aborted"])
             if not solved["converged"]:
+                censored_pattern.append((sign, j))
+                censored_linear_rows.append(L @ (sign * base_delta[j]))
                 continue
             num_noise_floor_accepted += int(solved["noise_floor_accepted"])
             converged_pattern.append((sign, j))
@@ -4999,6 +5627,18 @@ def check_multiplier_bootstrap(
             for idx, label in enumerate(target_labels)
         }
         z_linear = np.array(z_linear_rows)
+        se_ratio_readings = _se_ratio_readings(
+            z_linear,
+            z,
+            converged_pattern,
+            _linearized_draw_se(per_subject_stacks, bread_factored, num_subjects, L),
+            se_l,
+            target_labels,
+            config,
+            config.random_seed + 23,
+            censored_linear_rows=np.array(censored_linear_rows),
+            censored_pattern=censored_pattern,
+        )
         tail_readings = _tail_coverage_readings(
             z_linear,
             z,
@@ -5015,6 +5655,7 @@ def check_multiplier_bootstrap(
     else:
         bootstrap_se = np.full(len(target_labels), math.nan)
         se_ratio_by_target = {label: math.nan for label in target_labels}
+        se_ratio_readings = _no_se_ratio_readings(target_labels)
         tail_readings = _no_tail_coverage_readings(target_labels)
         b_L = math.nan
         mean_shift_pattern = list(converged_pattern)
@@ -5030,32 +5671,22 @@ def check_multiplier_bootstrap(
         config.random_seed + 11,
         config.num_null_band_samples,
     )
+    # The range the RAW ratio (se_ratio_by_target) falls in from the sampling error of the draws
+    # alone. Reported for reading that ratio; the gate below judges the corrected one, which has
+    # that error divided out (_se_ratio_readings).
     band_lo = null_bands["per_target_sd_lower"]
     band_hi = null_bands["per_target_sd_upper"]
 
-    ratios = np.array(
-        [se_ratio_by_target[label] for label in target_labels], dtype=np.float64
-    )
-    # Per-target evaluation over the FINITE ratios only. A single non-identified target (se_l == 0
-    # -> NaN ratio) must not disable the band gate for every other target, which is what an
-    # all-or-nothing np.all(np.isfinite(ratios)) did: it let every healthy target's SE go
-    # uncompared and still reported PASSED.
-    band_available = not math.isnan(band_lo) and not math.isnan(band_hi)
-    evaluable_ratios = ratios[np.isfinite(ratios)]
-    any_above = bool(
-        band_available and evaluable_ratios.size and np.any(evaluable_ratios > band_hi)
-    )
-    any_below = bool(
-        band_available and evaluable_ratios.size and np.any(evaluable_ratios < band_lo)
-    )
-    unevaluable_targets = [
-        label
-        for label, ratio in zip(target_labels, ratios, strict=False)
-        if not np.isfinite(ratio)
-    ]
-    band_evaluable = (
-        band_available and not unevaluable_targets and len(target_labels) > 0
-    )
+    # Judged target by target: one non-identified target (se_l == 0) is unjudged and blocks a
+    # pass, but must not switch the comparison off for the others, which is what an
+    # all-or-nothing test once did -- every healthy target's SE went uncompared and the check
+    # still reported PASSED.
+    se_ratio_gate = _evaluate_se_ratio_gate(se_ratio_readings, config)
+    se_ratio_failed = se_ratio_gate["se_ratio_failed"]
+    se_ratio_warned = se_ratio_gate["se_ratio_warned"]
+    se_ratio_conservative = se_ratio_gate["se_ratio_conservative"]
+    se_ratio_gate_evaluable = se_ratio_gate["se_ratio_gate_evaluable"]
+    unevaluable_targets = se_ratio_gate["se_ratio_unjudged_targets"]
     mean_shift_null_upper = _mean_shift_null_upper(
         null_bands,
         mean_shift_pattern,
@@ -5090,15 +5721,12 @@ def check_multiplier_bootstrap(
     wald_coverage_warned = tail_location_warned or tail_width_warned
     wald_coverage_failed = tail_location_failed or tail_width_failed
 
-    narrower_than_band_message = (
-        "Bootstrap SEs fall below the sandwich SEs beyond the simulated null band: the "
-        "sandwich SE is likely overstated (conservative) on this dataset."
-    )
-
     # Same precedence rationale as check_exact_nonlinear_perturbations: statistically
     # confirmed fragility FAILS outright (measured on all executed re-solves, with no
     # optimistic-subset caveat); after that, exclusions select the easy draws, so a FAILED
-    # verdict from the converged subset stands, but a PASS does not.
+    # verdict from the converged subset stands, but a PASS does not. For the SE ratio that
+    # holds because its lower bound is computed on a floor that excluded re-solves cannot
+    # raise (_se_ratio_readings).
     if solver_confirmed_unhealthy:
         status = CheckStatuses.FAILED
         warnings_list.append(
@@ -5111,13 +5739,9 @@ def check_multiplier_bootstrap(
         )
     elif num_converged < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE:
         status = CheckStatuses.INDETERMINATE
-    elif any_above or mean_shift_failed or wald_coverage_failed:
+    elif se_ratio_failed or mean_shift_failed or wald_coverage_failed:
         status = CheckStatuses.FAILED
-        if any_above:
-            warnings_list.append(
-                "Bootstrap SEs exceed the sandwich SEs beyond the simulated null band: the "
-                "sandwich SE is likely understated (anticonservative) on this dataset."
-            )
+        warnings_list.extend(_se_ratio_messages(se_ratio_gate, "bootstrap", "failure"))
         if mean_shift_failed:
             warnings_list.append(
                 _mean_shift_message(
@@ -5138,19 +5762,22 @@ def check_multiplier_bootstrap(
             "optimistically selected."
         )
     elif not (
-        band_evaluable and mean_shift_gate_evaluable and wald_coverage_gate_evaluable
+        se_ratio_gate_evaluable
+        and mean_shift_gate_evaluable
+        and wald_coverage_gate_evaluable
     ):
         # An unevaluable gate is not a pass: with no SE comparison performed for some target (or
         # no evaluable mean-shift comparison at all) there is nothing left to have passed.
         status = CheckStatuses.INDETERMINATE
-        if unevaluable_targets or not band_available:
+        if not se_ratio_gate_evaluable:
             warnings_list.append(
-                "The bootstrap-vs-sandwich SE band could not be evaluated for "
+                "The bootstrap-vs-sandwich SE comparison could not be made for "
                 + (
                     f"target(s) {', '.join(unevaluable_targets)} (no identified target "
-                    "variance to compare against)"
+                    "variance to compare against, or too few re-solved directions to put a "
+                    "confidence bound on the ratio)"
                     if unevaluable_targets
-                    else "any target (the null band itself is unavailable)"
+                    else "any target"
                 )
                 + "; no SE comparison was performed for those targets, so the check is "
                 "INDETERMINATE rather than passed."
@@ -5178,19 +5805,27 @@ def check_multiplier_bootstrap(
                 )
                 + ", so the check is INDETERMINATE rather than passed."
             )
-        if any_below:
-            warnings_list.append(narrower_than_band_message)
-    elif any_below or mean_shift_warned or wald_coverage_warned:
-        # Three kinds of WARNING share this rung and must not be confused downstream: a
-        # below-band ratio is a statement about the reported VARIANCE (overstated -> the
-        # calibrated CONSERVATIVE verdict); a mean-shift or tail-location warning is a statement
-        # about where the interval SITS (the variance just passed its own band); a tail-shape
-        # warning says the interval is too NARROW for the re-solves' tails, by a point or two of
-        # coverage. warning_drivers below is what lets _derive_verdict and the summary keep them
-        # apart.
+        warnings_list.extend(
+            _se_ratio_messages(se_ratio_gate, "bootstrap", "conservative")
+        )
+    elif (
+        se_ratio_conservative
+        or se_ratio_warned
+        or mean_shift_warned
+        or wald_coverage_warned
+    ):
+        # Three kinds of WARNING share this rung and must not be confused downstream: an SE
+        # ratio below its conservative limit is a statement about the reported VARIANCE
+        # (overstated -> the calibrated CONSERVATIVE verdict); a mean-shift or tail-location
+        # warning is a statement about where the interval SITS (the variance just passed its
+        # own comparison); an SE ratio above its warning limit or a tail-shape warning says the
+        # interval is too NARROW for the re-solves -- their standard deviation or their tails
+        # -- by a point or two of coverage. warning_drivers below is what lets _derive_verdict
+        # and the summary keep them apart.
         status = CheckStatuses.WARNING
-        if any_below:
-            warnings_list.append(narrower_than_band_message)
+        warnings_list.extend(
+            _se_ratio_messages(se_ratio_gate, "bootstrap", "conservative")
+        )
         if mean_shift_warned:
             warnings_list.append(
                 _mean_shift_message(
@@ -5204,6 +5839,12 @@ def check_multiplier_bootstrap(
             warnings_list.extend(_wald_coverage_messages(wald_coverage, "warning"))
     else:
         status = CheckStatuses.PASSED
+    # The warning tier's message is the run's only statement of a measured width finding, so it
+    # is reported whatever decided the status -- another gate's failure, an unhealthy solver or
+    # an unjudged sibling target -- as warning_drivers records it. Not when the ensemble was
+    # too thin to read: the gate's readings are NaN there and nothing fired.
+    if se_ratio_warned and not se_ratio_failed:
+        warnings_list.extend(_se_ratio_messages(se_ratio_gate, "bootstrap", "warning"))
 
     # See the identically-named block in check_exact_nonlinear_perturbations: which gate drove
     # the status, so _derive_verdict can separate a location finding from a variance one without
@@ -5213,7 +5854,7 @@ def check_multiplier_bootstrap(
         name
         for name, fired in (
             ("solver_fragility", solver_confirmed_unhealthy),
-            ("se_ratio_above", any_above),
+            ("se_ratio_above", se_ratio_failed),
             ("mean_shift", mean_shift_failed),
             ("wald_coverage", tail_location_failed),
             ("wald_width", tail_width_failed),
@@ -5223,11 +5864,14 @@ def check_multiplier_bootstrap(
     # Recorded on their own terms, NOT gated on the final status. Gating se_ratio_below on
     # status == WARNING hid it whenever the mean-shift gate FAILED on the same run, leaving
     # failure_drivers == ["mean_shift"] and the caveat below announcing that the variance had
-    # been confirmed -- on a run whose bootstrap SEs had just come in under their own band.
+    # been confirmed -- on a run whose bootstrap SEs had just come in under their own limit.
+    # se_ratio_above is a driver at both tiers, like mean_shift: here it is the warning tier, a
+    # WIDTH finding that leaves the verdict CERTIFIED with a caveat (_width_caveat_lines).
     warning_drivers = [
         name
         for name, fired in (
-            ("se_ratio_below", any_below),
+            ("se_ratio_below", se_ratio_conservative),
+            ("se_ratio_above", se_ratio_warned and not se_ratio_failed),
             ("mean_shift", mean_shift_warned and not mean_shift_failed),
             ("wald_coverage", tail_location_warned and not tail_location_failed),
             ("wald_width", tail_width_warned and not tail_width_failed),
@@ -5241,9 +5885,9 @@ def check_multiplier_bootstrap(
     variance_confirmed = bool(
         not solver_unhealthy
         and num_converged >= MIN_CONVERGED_TRIALS_FOR_ENSEMBLE
-        and band_evaluable
-        and not any_above
-        and not any_below
+        and se_ratio_gate_evaluable
+        and not se_ratio_warned
+        and not se_ratio_conservative
         and not tail_width_warned
     )
 
@@ -5254,9 +5898,12 @@ def check_multiplier_bootstrap(
         "sandwich_se_by_target": {
             label: float(se_l[idx]) for idx, label in enumerate(target_labels)
         },
+        # The raw ratio and the range the draws' sampling error alone gives it, for reading;
+        # the gate's own statistic and findings are the se_ratio_* keys of se_ratio_gate.
         "se_ratio_by_target": se_ratio_by_target,
         "se_ratio_null_band": [band_lo, band_hi],
         "se_ratio_band_unevaluable_targets": unevaluable_targets,
+        **se_ratio_gate,
         "mean_shift_se": b_L,
         "mean_shift_null_upper": mean_shift_null_upper,
         "mean_shift_warn_threshold": mean_shift_warn_threshold,
@@ -5294,17 +5941,11 @@ def check_multiplier_bootstrap(
         "multiplier_distribution": config.bootstrap_multiplier_distribution,
     }
 
-    # Per-criterion outcomes, guarded the same way the status logic is: evaluable_ratios is
-    # empty when every target is unidentified or too few trials converged (np.argmax on an
-    # empty array RAISES rather than returning NaN), and b_L / mean_shift_threshold are NaN
-    # whenever the ensemble was too thin to simulate a null band -- those criteria then read
-    # [not evaluated] instead of showing NaN as if it were a measurement.
-    ratio_gates_evaluable = bool(evaluable_ratios.size) and band_evaluable
-    if ratio_gates_evaluable:
-        worst_ratio = float(evaluable_ratios[np.argmax(np.abs(evaluable_ratios - 1.0))])
-        ratio_value = f"worst {worst_ratio:.3g}"
-    else:
-        ratio_value = "not evaluable on this ensemble"
+    # Per-criterion outcomes, guarded the same way the status logic is: the SE-ratio rows have
+    # no target to quote when every target is unidentified or too few trials converged, and
+    # b_L / mean_shift_threshold are NaN whenever the ensemble was too thin to simulate a null
+    # band -- those criteria then read [not evaluated] instead of showing NaN as if it were a
+    # measurement.
     criteria = [
         CriterionResult(
             description=(
@@ -5330,34 +5971,7 @@ def check_multiplier_bootstrap(
             # be bad luck, FAILED once the lower confidence bound confirms it.
             severity="fail" if solver_confirmed_unhealthy else "indeterminate",
         ),
-        CriterionResult(
-            description=(
-                f"no bootstrap/sandwich SE ratio above {band_hi:.3g}, the top of the range "
-                "expected if nothing were wrong (above it, the sandwich SE is likely "
-                "understated)"
-            )
-            if not math.isnan(band_hi)
-            else (
-                "no bootstrap/sandwich SE ratio above the top of the range expected if "
-                "nothing were wrong"
-            ),
-            value=ratio_value,
-            ok=(not any_above) if ratio_gates_evaluable else None,
-        ),
-        CriterionResult(
-            description=(
-                f"no bootstrap/sandwich SE ratio below {band_lo:.3g}, the bottom of that "
-                "range (below it, the sandwich SE is likely conservative)"
-            )
-            if not math.isnan(band_lo)
-            else (
-                "no bootstrap/sandwich SE ratio below the bottom of the range expected if "
-                "nothing were wrong"
-            ),
-            value=ratio_value,
-            ok=(not any_below) if ratio_gates_evaluable else None,
-            severity="warn",
-        ),
+        *_se_ratio_criteria(se_ratio_gate, "bootstrap"),
         *_mean_shift_criteria(
             b_L,
             mean_shift_warn_threshold,
@@ -5375,6 +5989,168 @@ def check_multiplier_bootstrap(
         warnings=warnings_list,
         criteria=criteria,
     )
+
+
+# What the second pass keeps of the first, under metrics["first_pass"].
+_BOOTSTRAP_FIRST_PASS_KEYS = (
+    "num_draws",
+    "num_trials",
+    "num_converged_trials",
+    "failure_drivers",
+    "warning_drivers",
+    "se_ratio_corrected_by_target",
+    "se_ratio_corrected_lower_by_target",
+    "se_ratio_corrected_upper_by_target",
+)
+
+
+def _bootstrap_second_pass_reason(
+    first_pass: CheckResult, config: DiagnosticConfig
+) -> str:
+    """
+    Why a first bootstrap pass is not the last word, as a clause for the report, or "" when it
+    stands. The second pass is taken when the first pass's DRAWS leave a question open:
+
+      - a gate that reads the re-solved draws reported a finding, at either tier -- any entry
+        of failure_drivers or warning_drivers other than the re-solve failure rate; or
+      - some target's estimated SE ratio is outside [conservative limit, warn limit] with
+        nothing reported about it: an estimate past a limit that its confidence bound has not
+        reached, the case where the draws could not tell and more of them can.
+
+    The second condition is what keeps the two passes as sensitive as the larger size alone. A
+    finding needs a confident bound, and at the first pass's size a real excess often has the
+    estimate past the limit and the bound short of it: taking the second pass only on a finding
+    failed a true ratio of 1.22 on 83% of simulated ensembles, against 92% for 400 draws
+    throughout, and called a true 0.80 conservative on 87% against 100%. With this condition
+    the two passes failed exactly as often as the larger size in every scenario, called
+    conservative within a point of it, and warned within five points, the shortfall being runs
+    at the warning limit itself (ADR 0002, addendum of 2027-01-01). It costs a second pass on
+    runs whose ratio sits near a limit, and none on a linear or nearly linear run, whose
+    estimate is at 1.
+
+    A first pass whose only complaint is how many re-solves FAILED is reported as it is,
+    INDETERMINATE or FAILED: so is one too thin to read, or with a gate that could not be
+    evaluated. None of those is a question about the draws' distribution, which is what the
+    larger size was measured to settle. The failure-rate rungs compare an exact binomial bound
+    with bad_direction_probability_target and were set at the first pass's size; four times
+    the trials confirm rates that size leaves INDETERMINATE (4 failures in 200 trials and 22 in
+    800 on one simulated deployment: NOT CERTIFIED at the first size, INVALID at the second,
+    with the converged re-solves' SE ratios within 3% of 1 at both). Continuing such a run
+    would move that rule's operating point without its having been examined there, and failed
+    re-solves are the costly ones. Both readings say not to rely on the bootstrap.
+
+    Never taken when the second pass is not larger than the first.
+    """
+    if config.num_bootstrap_confirmation_draws <= config.num_bootstrap_draws:
+        return ""
+    metrics = first_pass.metrics
+    findings = list(
+        dict.fromkeys(
+            name
+            for name in (
+                *(metrics.get("failure_drivers") or ()),
+                *(metrics.get("warning_drivers") or ()),
+            )
+            if name != "solver_fragility"
+        )
+    )
+    if findings:
+        return f"reported {', '.join(findings)}"
+    conservative_limit, warn_limit, _ = _se_ratio_limits(config)
+    for target, ratio in (metrics.get("se_ratio_corrected_by_target") or {}).items():
+        if ratio is None or math.isnan(ratio):
+            continue
+        if ratio > warn_limit:
+            return (
+                f"estimated the SE ratio of {target} at {ratio:.3g}, past the warning limit "
+                f"{warn_limit:.3g}, without the confidence to report it"
+            )
+        if ratio < conservative_limit:
+            return (
+                f"estimated the SE ratio of {target} at {ratio:.3g}, under the conservative "
+                f"limit {conservative_limit:.3g}, without the confidence to report it"
+            )
+    return ""
+
+
+def check_multiplier_bootstrap_in_passes(
+    g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
+    eta_hat: jnp.ndarray,
+    g0: np.ndarray,
+    bread_factored,
+    per_subject_stacks: np.ndarray,
+    num_subjects: int,
+    L: np.ndarray,
+    target_labels: list[str],
+    V_hat: np.ndarray,
+    config: DiagnosticConfig,
+    *,
+    resolve_noise_floor: ResolveNoiseFloor | None = None,
+) -> CheckResult:
+    """
+    check_multiplier_bootstrap with config.num_bootstrap_draws, and again with
+    config.num_bootstrap_confirmation_draws when the first pass's draws leave a question open
+    (_bootstrap_second_pass_reason). The result returned is the last pass run, unchanged but
+    for three metrics -- num_passes, second_pass_reason, and, after a second pass, first_pass
+    (the first pass's size, drivers and SE-ratio readings) -- and a message saying that a
+    second pass was taken and why.
+
+    The second pass is exactly check_multiplier_bootstrap at the larger size: the same seed,
+    whose draws begin with the first pass's (sample_multiplier_perturbations fills its sample
+    in order), so it continues the first pass and is not a second opinion on it. Two
+    consequences. A run is flagged by the two passes only if the larger size alone would flag
+    it, so the second pass cannot add a finding the larger size would not have made. And what
+    the two passes can miss is only a run whose first pass raised no question and which the
+    larger size would have flagged; the rule for taking the second pass is drawn to make that
+    rare.
+
+    The first pass's re-solves are run again inside the second, so a run that takes the second
+    pass costs the two sizes together.
+    """
+    arguments = (
+        g_tilde,
+        eta_hat,
+        g0,
+        bread_factored,
+        per_subject_stacks,
+        num_subjects,
+        L,
+        target_labels,
+        V_hat,
+    )
+    first_pass = check_multiplier_bootstrap(
+        *arguments, config, resolve_noise_floor=resolve_noise_floor
+    )
+    reason = _bootstrap_second_pass_reason(first_pass, config)
+    if not reason:
+        first_pass.metrics["num_passes"] = 1
+        first_pass.metrics["second_pass_reason"] = ""
+        return first_pass
+    logger.info(
+        "Multiplier bootstrap: the first %d draws %s; running the check again with %d draws.",
+        config.num_bootstrap_draws,
+        reason,
+        config.num_bootstrap_confirmation_draws,
+    )
+    result = check_multiplier_bootstrap(
+        *arguments,
+        dataclasses.replace(
+            config, num_bootstrap_draws=config.num_bootstrap_confirmation_draws
+        ),
+        resolve_noise_floor=resolve_noise_floor,
+    )
+    result.metrics["num_passes"] = 2
+    result.metrics["second_pass_reason"] = reason
+    result.metrics["first_pass"] = {
+        "status": first_pass.status,
+        **{key: first_pass.metrics.get(key) for key in _BOOTSTRAP_FIRST_PASS_KEYS},
+    }
+    result.message = (
+        f"Second pass: the first {config.num_bootstrap_draws} draws {reason}, so the check "
+        f"was run again with {config.num_bootstrap_confirmation_draws} draws, the first "
+        f"{config.num_bootstrap_draws} among them, and that run is the one reported here."
+    )
+    return result
 
 
 ###############################################################################
@@ -6171,7 +6947,7 @@ def _is_location_only(result: CheckResult) -> bool:
     tail coverage, or both (_LOCATION_DRIVERS) -- i.e. the finding is about WHERE the estimate
     sits, not about the variance, which its own SE comparison did not impeach. That comparison
     usually passed, but it can also have been inconclusive (an unhealthy solver, an
-    unevaluable band); the run is NOT_CERTIFIED either way, and _variance_confirmed says which.
+    unevaluable gate); the run is NOT_CERTIFIED either way, and _variance_confirmed says which.
     See the location_only_failure rung in _derive_verdict.
 
     False for any check that does not record drivers, which keeps reports pickled before the
@@ -6239,12 +7015,14 @@ def _derive_verdict(
        NOT_CERTIFIED on its own -- but it decides whether the summary may say so; see
        _location_next_step_lines.)
     3. CONSERVATIVE -- nothing failed or unresolved, but a calibrated conservatism signal fired:
-       the bootstrap's below-band WARNING (sandwich SE overstated), or
+       the bootstrap's low-side SE-ratio WARNING (sandwich SE overstated), or
        `influence_concentration`'s WARNING (its n_eff floor has measured precision 0.73 /
        recall 0.59 for a >2x-inflated variance, and the inflation it predicts is conservative).
        A bootstrap WARNING driven ONLY by a location warn tier (mean shift, tail coverage) does
        not reach this rung --
-       it says the interval is off center, not that its width is inflated.
+       it says the interval is off center, not that its width is inflated. Neither does one
+       driven by the warn tier of a width gate (the tail shape, or an SE ratio confidently
+       above its warn limit): that says the interval is too narrow, the opposite finding.
     4. CERTIFIED -- everything else, with `verdict_basis` recording how: "bootstrap" (the
        linearization-free SE comparison ran and passed) or "screen" (the run was quiet enough
        that the screen never called for it -- every screen-quiet design in the calibration grids
@@ -6310,11 +7088,12 @@ def _derive_verdict(
         return DiagnosticVerdicts.NOT_CERTIFIED, ""
 
     influence = check_results.get("influence_concentration")
-    # A bootstrap WARNING is only the CONSERVATIVE signal when it is the below-band SE ratio --
+    # A bootstrap WARNING is only the CONSERVATIVE signal when it is the low-side SE ratio --
     # the calibrated "variance is wider than it needs to be" finding. A location warning (mean
     # shift, tail location) shares the WARNING status but says the opposite kind of thing (the
-    # variance was confirmed; the interval is off center by ~1 coverage point), and a tail-shape
-    # warning (wald_width) says the interval is too NARROW for the re-solves' tails, so neither
+    # variance was confirmed; the interval is off center by ~1 coverage point), and a width
+    # warning (wald_width, or the warn tier of se_ratio_above) says the interval is too NARROW
+    # for the re-solves, so neither
     # may borrow a verdict that reads "width likely inflated". Each leaves the verdict CERTIFIED
     # and is surfaced by the check's own row and the caveat line under the verdict.
     bootstrap_warning_drivers = _status_drivers(bootstrap, "warning_drivers")
@@ -6342,7 +7121,7 @@ def _derive_verdict(
 def _gates_evaluable(result: CheckResult) -> bool:
     """
     Whether every distortion gate a re-solve check records was evaluable: the mean shift and
-    the three tail gates (the SE-ratio band is part of _variance_confirmed). A key a report
+    the three tail gates (the SE-ratio gate is part of _variance_confirmed). A key a report
     predates reads as evaluable, as the check would have treated a gate it did not have.
     """
     return all(
@@ -6514,18 +7293,20 @@ def run_diagnostic_suite(
                 g_tilde, eta_hat, g0, B_hat_np, bread_factored, L, V_hat, config
             )
         if run_bootstrap:
-            check_results["multiplier_bootstrap"] = check_multiplier_bootstrap(
-                g_tilde,
-                eta_hat,
-                g0,
-                bread_factored,
-                per_subject_stacks,
-                num_subjects,
-                L,
-                target_labels,
-                V_hat,
-                config,
-                resolve_noise_floor=resolve_noise_floor,
+            check_results["multiplier_bootstrap"] = (
+                check_multiplier_bootstrap_in_passes(
+                    g_tilde,
+                    eta_hat,
+                    g0,
+                    bread_factored,
+                    per_subject_stacks,
+                    num_subjects,
+                    L,
+                    target_labels,
+                    V_hat,
+                    config,
+                    resolve_noise_floor=resolve_noise_floor,
+                )
             )
 
         # local_nonlinearity and multiplier_bootstrap are two stages of ONE decision -- a
@@ -6680,13 +7461,18 @@ def run_diagnostic_suite(
         "num_directions": config.num_directions,
         "num_exact_directions": config.num_exact_directions or config.num_directions,
         "num_bootstrap_draws": config.num_bootstrap_draws,
+        "num_bootstrap_confirmation_draws": config.num_bootstrap_confirmation_draws,
     }
     bootstrap_result = check_results.get("multiplier_bootstrap")
     if bootstrap_result is not None:
+        # Of the pass that is reported: the second when one was taken (num_bootstrap_passes).
         monte_carlo_counts["num_bootstrap_draws_executed"] = int(
             bootstrap_result.metrics.get(
                 "num_draws_executed", config.num_bootstrap_draws
             )
+        )
+        monte_carlo_counts["num_bootstrap_passes"] = int(
+            bootstrap_result.metrics.get("num_passes", 1)
         )
 
     return DiagnosticReport(

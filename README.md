@@ -153,7 +153,8 @@ Jacobian-drift checks stay opt-in (pass `--diagnostic_config_pickle`/`diagnostic
 `multiplier_bootstrap="auto"`: it runs automatically -- extra re-solves included -- whenever the
 calibrated screen trips or local nonlinearity does not pass outright, and stays off on quiet runs
 (`"always"`/`"off"` force it either way). It is the check that turns a screen-tripped run into a
-per-dataset verdict on the reported standard errors.
+per-dataset verdict on the reported standard errors. It uses 100 draws, and 400 when the
+first 100 report a finding or leave one open.
 It does not change the adjusted sandwich estimator itself,
 and a diagnostic failure does not mean the classical sandwich is valid instead. See
 [`docs/diagnostics.md`](docs/diagnostics.md) for what each check does and does not establish, or

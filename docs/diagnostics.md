@@ -504,7 +504,9 @@ a low ratio on a censored
 ensemble an artifact. A `failed` from the converged subset stands even under heavy censoring --
 the same censoring argument makes it *optimistically* selected, so a failure on it is
 trustworthy, while a pass on it is not: gates passing with an unhealthy solver reads
-`indeterminate`. An **unevaluable** gate is likewise never a pass: if the SE-ratio gate
+`indeterminate`. For the SE ratio that argument is enforced rather than assumed: its lower
+bound is computed on a floor that no outcome of the failed re-solves could undercut (section
+3b, "Failed re-solves"). An **unevaluable** gate is likewise never a pass: if the SE-ratio gate
 could not judge every target (no identified variance, or too few converged directions to put
 a bound on its ratio), the mean-shift gate was suppressed or
 unavailable, or no target had both tail-coverage bounds, the status is `indeterminate` with a
@@ -591,6 +593,22 @@ it is measured rather than assumed: the ensemble's perturbations are resampled w
 `1 - confidence_level` and `confidence_level` quantiles of the resampled ratios are reported as
 `se_ratio_corrected_lower_by_target` and `se_ratio_corrected_upper_by_target`.
 
+**Failed re-solves.** The ratio is read on the converged trials, and dropping trials can move
+it either way. It goes *up* when the dropped trials are large ones whose re-solves would have
+tracked their linear predictions: an ensemble that reads `1.06` whole reads `1.20` without two
+such pairs. So the lower bound, which every high-side finding is judged on, is computed on a
+floor instead,
+
+    floor = sqrt( sum over converged (r - mean)^2 / (N - 1) )  /  SD(linearized, all N trials),
+
+with `N` counting every executed trial. Whatever the failed re-solves would have returned, the
+full ensemble's ratio is at least this: they add nothing to the numerator, and their linear
+predictions, which need no solve, stay in the denominator. Excluding trials therefore cannot
+create a high-side finding or raise one a tier. With no failed re-solves the floor is the ratio
+itself and nothing changes. The estimate and the upper bound stay on the converged trials; a
+low-side finding on a censored ensemble is what censoring produces on its own, and the status
+logic treats it that way.
+
 The limits are the coverage levels the other gates hold the interval to, written as a ratio of
 standard deviations: a centered normal estimate whose standard deviation is `R` times the
 reported SE is covered by a 95% Wald interval with probability `2 Phi(1.96 / R) - 1`
@@ -599,24 +617,32 @@ reported SE is covered by a 95% Wald interval with probability `2 Phi(1.96 / R) 
 | Limit | Default | Coverage at the limit | Finding |
 |---|---|---|---|
 | `se_ratio_warn_limit` | `1.044` | `94.0%`, the mean shift's warning level | `se_ratio_warned`: the **lower** bound is above it |
-| `se_ratio_fail_limit` | `1.116` | `92.1%`, the mean shift's failing level | `se_ratio_failed`: warned, **and** the ratio itself is above it |
+| `se_ratio_fail_limit` | `1.116` | `92.1%`, the mean shift's failing level | `se_ratio_failed`: the **lower** bound is above it |
 | `se_ratio_conservative_limit` | `0.849` | `97.9%`, as far above 95% as the failing level is below | `se_ratio_conservative`: the **upper** bound is below it |
 
-The failing tier reads the ratio and not its bound. Once the bound has established an
-excess that matters, the ratio is the best estimate of its size, and asking for
-confidence that the size is past the fail limit as well let most such runs through (the ADR
-0002 addendum of 2027-01-01 has the numbers). The conservative call costs nothing but a wider
-interval when it is missed, so it is made only with confidence.
+Every finding is judged at its bound, so that it belongs to the dataset and not to the set
+of draws. A ratio estimated past the fail limit whose lower bound is not past it is a
+`warning`, and its CAVEAT line says that the run could not tell a caveat from a failure and
+that a larger `num_bootstrap_draws` (`num_exact_directions` for the exact check) narrows the
+bound. Failing on the estimate once the bound had cleared the warn limit was measured and
+dropped: on 200 simulated deployments of the two-cohort validation design at n = 1,000, each
+read on 40 independent sets of draws, no deployment had a long-run ratio above the fail limit,
+yet that rule failed 17 of the 8,000 runs, and no deployment on more than half of its sets.
+Judged at the bound, none failed. The price is power at a given number of draws: with 100
+antithetic pairs a true ratio of `1.16` fails on 28% of ensembles and `1.20` on 72%, the rest
+reading `warning`; with 400 pairs `1.16` fails on 85% (the ADR 0002 addendum of 2027-01-01 has
+the numbers).
 
 What a finding on the high side does and does not say. It says the re-solved estimates spread
 further than the linearization predicts, by a measured amount and with confidence. It is a
 statement about the interval's coverage only as far as the re-solves' distribution is the
 estimator's, the premise the tail gates rest on too. On the two-cohort validation design that
-premise holds at n = 1,000, where the deployments the failing tier picks out are covered 80%
-of the time, and not at n = 250 or 500, where it fires on 4-10% of deployments -- those whose
-fitted policy parameter sits where the target's first-order sensitivity to it vanishes, so the
-re-solves show a second-order term the sandwich has no entry for -- and their intervals cover
-as well as the rest. The low-side finding held at every size: those intervals cover 99%.
+premise does not hold at small n: at n = 250 and 500 the failing tier fires on 3.4% and 0.9%
+of deployments -- mostly those whose fitted policy parameter sits where the target's
+first-order sensitivity to it vanishes, so the re-solves show a second-order term the sandwich
+has no entry for -- and their intervals cover 94.4% and 93.6% of the time, against 95.4% and
+95.3% for all deployments. At n = 1,000 it fires on 9 of 20,000. The low-side finding held at
+every size: those intervals cover 99%.
 
 The gate judges **each target**: a target with no identified variance (`se_l == 0`), or whose
 ratio has no bound, is listed in `se_ratio_unjudged_targets` (and, under its earlier name, in
@@ -628,10 +654,11 @@ exactly linear run's ratio as drawn falls in from the sampling error of the draw
 (per-target SD ratios, Bonferroni-adjusted across targets). It was the gate through lifejacket
 2.1.0 and is not one now. A range that wide is left by `1 - confidence_level` of exactly linear
 runs, half of them on each side, so one such run in twenty was reported `failed` or `warning`
-for its draws alone, and it has little power against a real excess of the same size. Over
-300 simulated ensembles of 100 antithetic pairs, a true ratio of `1.20` (89.8% coverage) left
-the range on 62% and fails this gate on 98%; exactly linear draws left it on 5% and fire this
-gate on none.
+for its draws alone, and what it reported did not depend on the size of the excess. Over
+300 simulated ensembles of 100 antithetic pairs, exactly linear draws left it on 5% and fire
+this gate on none; a true ratio of `1.08` (93.0% coverage, short of the failing level) left it
+on the failing side on 22%, where this gate warns on 90% and fails none; a true ratio of
+`1.30` (86.8%) left it on 83%, and fails this gate on 99%.
 
 `mean_shift_se` is the same statistic, on the same complete-pairs
 sub-ensemble and against the same banded-with-floor threshold, as in the exact check above, and
@@ -670,7 +697,9 @@ suspected but not measured, and the converged subset is optimistically selected.
 `se_ratio_unjudged_targets`, a suppressed/unavailable
 mean-shift gate, or a tail-coverage reading or bound missing for a target -- because with no SE comparison
 performed for some target there is nothing left
-to have passed (an SE-ratio finding on another target is still reported as a warning in that case). Else
+to have passed (an SE-ratio finding on another target is still reported in that case: the
+warning tier's sentence is emitted, and `se_ratio_above` listed in `warning_drivers`, whatever
+decided the status -- another gate's failure, an unhealthy solver, or an unjudged target). Else
 `warning` if `se_ratio_conservative` (sandwich SE overstated -- the **conservative**
 blow-up direction ADS-142 found to be the common failure mode), **or** `se_ratio_warned`
 (sandwich SE understated by enough to cost about a point of coverage, short of the failing
@@ -1149,8 +1178,11 @@ operating characteristics the ADS-142 experiments measured for it (see the
   Because that line calls the interval "usable", it is printed only under a verdict that says to
   report (`certified` or `conservative`): a warn-tier location finding on a run held back by
   anything else gets no CAVEAT line, only its own rows in the check table.
-- `certified` -- everything gated passed. `verdict_basis` records how: `"bootstrap"` (the
-  SE comparison ran and passed) or `"screen"` (a quiet run that never called for it).
+- `certified` -- nothing gated failed. `verdict_basis` records how: `"bootstrap"` (the
+  bootstrap comparison ran and nothing in it failed; a warning-tier finding there leaves the
+  verdict `certified` with a CAVEAT line, and a width finding also leaves
+  `variance_confirmed` false, so this basis alone does not say the standard errors agreed) or
+  `"screen"` (a quiet run that never called for it).
 
 Uncalibrated warnings (radius-scaling exponents, `jacobian_drift`'s `rho`, exploration leading
 indicators) are reported but never move the verdict -- the experiments gave them no operating

@@ -1238,18 +1238,34 @@ The limits are the coverage levels the mean-shift floors stand for, written as a
 standard deviations (a centered normal estimate with standard deviation `R` times the reported SE
 is covered with probability `2 Phi(1.96 / R) - 1`): warn at `1.044` (94.0%), fail at `1.116`
 (92.1%), and a conservative limit at `0.849` (97.9%, as far above 95% as the failing level is
-below). The rule (`_evaluate_se_ratio_gate`):
+below). Every finding is judged at a confidence bound (`_evaluate_se_ratio_gate`):
 
-- `warning` when the lower confidence bound is above the warn limit. Verdict CERTIFIED, with a
-  CAVEAT line that quotes the ratio and the coverage it implies, as for the tail-shape gate.
-- `failed` when that holds and the ratio itself is above the fail limit. Verdict INVALID.
+- `warning` when the lower bound is above the warn limit. Verdict CERTIFIED, with a CAVEAT line
+  that quotes the ratio and the coverage it implies, as for the tail-shape gate.
+- `failed` when the lower bound is above the fail limit. Verdict INVALID.
 - the conservative finding when the upper bound is below the conservative limit. Verdict
   CONSERVATIVE from the bootstrap; `failed` in the exact check when its solver is healthy, as
   before.
 
+A ratio estimated past the fail limit whose lower bound is not past it is a `warning`. Its
+CAVEAT line then says that the run could not tell a caveat from a failure and names the setting
+that would (`num_bootstrap_draws`, or `num_exact_directions` for the exact check).
+
 `check_exact_nonlinear_perturbations` takes the same per-target gate in place of its joint
 generalized-eigenvalue range. `se_ratios` and `se_ratio_null_band` are still reported by both
 checks, for reading.
+
+**Failed re-solves.** The ratio is read on the converged trials, and leaving trials out can
+raise it. An ensemble whose re-solves spread 1.2 times their linear predictions on ordinary
+draws and track them on two large ones reads 1.06 whole and 1.20 without those two pairs. So the
+lower bound is computed on a floor,
+
+    sqrt( sum over converged (r - mean)^2 / (N - 1) )  /  SD(linearized, all N trials),
+
+which is at most the full ensemble's ratio whatever the failed re-solves would have returned:
+they add nothing to the numerator, and their linear predictions, which need no solve, stay in
+the denominator. A high-side finding on a censored ensemble therefore stands, which the status
+logic of both checks already assumed. With no failed re-solves the floor is the ratio itself.
 
 **Operating characteristics.** 300 simulated ensembles per row, in SE units, with linearized
 draws `N(0, 1)` and re-solves of known population standard deviation; "old" is the ratio as drawn
@@ -1260,64 +1276,87 @@ outside its simulated range. 100 antithetic pairs, the bootstrap's default:
 | linear | 1.00 | 95.0% | 1% | 4% | 0 | 0 | 0 |
 | wider, a function of the linear draw | 1.02 | 94.5% | 5% | 2% | 0 | 0 | 0 |
 | | 1.05 | 93.8% | 12% | 1% | 0 | 9% | 0 |
-| | 1.08 | 93.0% | 22% | 0 | 3% | 86% | 0 |
-| | 1.12 | 92.0% | 37% | 0 | 43% | 57% | 0 |
-| | 1.16 | 90.9% | 50% | 0 | 88% | 12% | 0 |
-| | 1.20 | 89.8% | 62% | 0 | 98% | 2% | 0 |
-| | 1.30 | 86.8% | 83% | 0 | 100% | 0 | 0 |
+| | 1.08 | 93.0% | 22% | 0 | 0 | 90% | 0 |
+| | 1.12 | 92.0% | 37% | 0 | 2% | 98% | 0 |
+| | 1.16 | 90.9% | 50% | 0 | 28% | 72% | 0 |
+| | 1.20 | 89.8% | 62% | 0 | 72% | 28% | 0 |
+| | 1.25 | 88.3% | 75% | 0 | 94% | 6% | 0 |
+| | 1.30 | 86.8% | 83% | 0 | 99% | 1% | 0 |
+| | 1.40 | 83.8% | 93% | 0 | 100% | 0 | 0 |
 | narrower, a function of the linear draw | 0.95 | 96.1% | 1% | 7% | 0 | 0 | 0 |
 | | 0.90 | 97.1% | 0 | 27% | 0 | 0 | 0 |
 | | 0.80 | 98.6% | 0 | 93% | 0 | 0 | 87% |
 | | 0.70 | 99.5% | 0 | 100% | 0 | 0 | 100% |
-| wider, independent of the linear draw | 1.04 | 94.0% | 8% | 0 | 2% | 4% | 0 |
-| | 1.12 | 92.0% | 36% | 0 | 50% | 4% | 0 |
-| | 1.22 | 89.2% | 82% | 0 | 88% | 0 | 0 |
+| wider, independent of the linear draw | 1.04 | 94.0% | 8% | 0 | 0 | 6% | 0 |
+| | 1.12 | 92.0% | 36% | 0 | 6% | 48% | 0 |
+| | 1.22 | 89.2% | 82% | 0 | 52% | 36% | 0 |
+| | 1.41 | 83.4% | 100% | 0 | 94% | 5% | 0 |
 
-The last three rows are the hard case for a reading that uses the linearized draws as its
-reference: spread that is no function of them. The gate still improves on the range there, but by
-less. At the exact check's default of 15 pairs (old range 0.66 to 1.39) the same pattern holds
-with less power: linear draws fired nothing; a true ratio of 1.30 failed on 88% (old: 31%) and
-one of 0.70 was called conservative on 83% (old: 30%).
+What the table shows, and what the rule costs:
+
+- Linear and near-linear re-solves (ratios of 0.95 to 1.02) are never flagged, where the range
+  flagged 5 to 8% of them.
+- An excess short of the failing level is reported as a warning and not failed. At a true ratio
+  of 1.08 the range failed 22% of ensembles; the gate fails none and warns on 90%.
+- At the fail limit itself the gate fails 2% (6% when the excess is independent of the linear
+  draw), about what a bound at this confidence level allows.
+- Past the limit every ensemble is flagged at one tier or the other, and how many fail depends
+  on how far past it the ratio is: 28% at 1.16, 72% at 1.20, 94% at 1.25. The range failed 50%,
+  62% and 75% of those, so between the limit and a ratio of about 1.2 the gate fails fewer runs
+  than the range did. Those runs read CERTIFIED with a CAVEAT line that quotes the coverage lost
+  and says more draws would settle it.
+- Excess that is no function of the linear draw is the hard case for a reading that uses the
+  linearized draws as its reference. At a true ratio of 1.22 the gate flags 88% and fails 52%,
+  where the range failed 82%.
+
+More draws buy the power back. At 400 pairs a true ratio of 1.16 fails on 85% of ensembles and
+one of 1.20 on all; one of 1.12 fails on 6%, and linear draws fire nothing. At the exact check's
+default of 15 pairs (old range 0.66 to 1.39) there is little power to fail: a true ratio of 1.30
+is flagged on 96% and fails on 31% (old: 31%), one of 1.40 fails on 49% (old: 41%), and one of
+0.70 is called conservative on 83% (old: 30%).
 
 **Validation on stored runs.** The bootstrap draws saved for the 2026-09-22 addendum's
 validation, re-read offline. Runs flagged by the SE comparison, old rule against new:
 
 | Design | Runs | Old: above range | Old: below range | New: failed | New: warned only | New: conservative |
 | --- | --- | --- | --- | --- | --- | --- |
-| two-cohort, n = 250 | 291 | 31 | 38 | 36 | 41 | 16 |
-| two-cohort, n = 500 | 298 | 35 | 38 | 16 | 63 | 20 |
-| two-cohort, n = 1,000 | 200 | 11 | 18 | 2 | 16 | 6 |
+| two-cohort, n = 250 | 291 | 31 | 38 | 14 | 63 | 16 |
+| two-cohort, n = 500 | 298 | 35 | 38 | 5 | 74 | 20 |
+| two-cohort, n = 1,000 | 200 | 11 | 18 | 1 | 17 | 6 |
 | two-cohort, n = 5,000 | 100 | 2 | 7 | 0 | 0 | 0 |
-| mixed-effects, n = 100 | 140 | 3 | 15 | 1 | 4 | 0 |
+| mixed-effects, n = 100 | 140 | 3 | 15 | 0 | 5 | 0 |
 
 The 300 learned-policy runs at n = 1,000 and n = 5,000 were then rerun end to end with this
 change (same seeds; estimates and variances unchanged). Verdicts, as certified / conservative /
-not certified / invalid, went from 169 / 20 / 0 / 11 to 188 / 10 / 0 / 2 at n = 1,000 and from
+not certified / invalid, went from 169 / 20 / 0 / 11 to 189 / 10 / 0 / 1 at n = 1,000 and from
 87 / 11 / 0 / 2 to 94 / 6 / 0 / 0 at n = 5,000.
 
 - All 13 earlier INVALID verdicts became CERTIFIED, and so did 16 of the 31 CONSERVATIVE ones.
   Ten of the 16 CONSERVATIVE verdicts that remain come from the influence-concentration signal
   with the bootstrap passing; six come from this gate's conservative finding.
-- Two runs at n = 1,000 moved from CERTIFIED to INVALID: ratios of 1.13 and 1.17 with lower
-  bounds of 1.07 and 1.12, where the ratios as drawn were 1.04. In both the fitted slope is past
-  its clip (0.41 and 0.50 against a clip at 0.4), where the adjusted SE treats the policy as
-  fixed and re-solves that land back inside the clip do not. Both intervals covered the true
-  value.
-- Sixteen of the 188 CERTIFIED runs at n = 1,000 carry the gate's CAVEAT line (15 of those 16
-  intervals covered); none does at n = 5,000.
+- One run at n = 1,000 moved from CERTIFIED to INVALID: a ratio of 1.17 with a lower bound of
+  1.119, where the ratio as drawn was 1.04. Its fitted slope is past its clip (0.50 against a
+  clip at 0.4), where the adjusted SE treats the policy as fixed and re-solves that land back
+  inside the clip do not. The interval covered the true value. Over 5,000 pairs this run's ratio
+  is 1.09, under the fail limit, and on nine other sets of 100 pairs its lower bound stayed
+  under the limit: this is the bound exceeding the long-run value, which the seed study below
+  puts at 6.5% of runs.
+- Seventeen of the 189 CERTIFIED runs at n = 1,000 carry the gate's CAVEAT line (16 of those 17
+  intervals covered); none does at n = 5,000. In one of the seventeen the ratio is past the fail
+  limit (1.13, lower bound 1.07).
 
 **Does a finding track coverage?** On the low side, yes. On the high side, only partly, and
-this is the main limit of the change. The NumPy implementation above agrees with the
-package on the stored runs (over the same number of runs it gives the table's counts at n = 500,
-1,000 and 5,000, and 35 / 38 / 19 at n = 250), so it was run for 20,000 deployments at each of
-the three smaller sizes and 2,000 to 3,000 at the larger ones. Share of deployments with each
-finding, and the coverage of those deployments' 95% Wald intervals:
+this is the main limit of the change. The NumPy implementation above agrees with the package:
+on the 300 rerun deployments its ratios match to five decimals, and its bounds, which are
+resampled with other seeds, give the same three counts. So it was run for 20,000 deployments at
+each of the three smaller sizes and 2,000 to 3,000 at the larger ones. Share of deployments
+with each finding, and the coverage of those deployments' 95% Wald intervals:
 
 | n | All | Old: above range | Old: below range | New: failed | New: warned only | New: conservative |
 | --- | --- | --- | --- | --- | --- | --- |
-| 250 | 95.4% | 10.6%, cover 94.3% | 12.4%, cover 97.4% | 10.3%, cover 94.7% | 15.8%, cover 95.0% | 5.7%, cover 99.0% |
-| 500 | 95.3% | 8.7%, cover 95.3% | 12.7%, cover 97.9% | 4.3%, cover 94.4% | 19.9%, cover 94.9% | 5.6%, cover 98.9% |
-| 1,000 | 95.0% | 5.1%, cover 95.4% | 12.8%, cover 97.5% | 0.40%, cover 80.0% | 10.0%, cover 94.2% | 4.9%, cover 99.2% |
+| 250 | 95.4% | 10.6%, cover 94.3% | 12.4%, cover 97.4% | 3.4%, cover 94.4% | 22.7%, cover 95.0% | 5.7%, cover 99.0% |
+| 500 | 95.3% | 8.7%, cover 95.3% | 12.7%, cover 97.9% | 0.9%, cover 93.6% | 23.3%, cover 94.9% | 5.6%, cover 98.9% |
+| 1,000 | 95.0% | 5.1%, cover 95.4% | 12.8%, cover 97.5% | 0.045% (9 runs, 7 covered) | 10.3%, cover 93.7% | 4.9%, cover 99.2% |
 | 5,000 | 96.0% | 3.2% | 6.4% | 0 | 0.07% | 1.2%, cover 97.1% |
 | 10,000 | 95.5% | 2.3% | 3.9% | 0 | 0 | 0.25% |
 | 20,000 | 96.0% | 3.2% | 2.0% | 0 | 0 | 0 |
@@ -1326,48 +1365,73 @@ finding, and the coverage of those deployments' 95% Wald intervals:
   whose fitted slope is just inside its clip (median 0.35 to 0.37 against a clip at 0.4, none
   past it), where re-solves that cross the clip stop responding to the slope. The range called
   more than twice as many runs conservative, and those covered 97.4% to 97.9%.
-- At n = 1,000 the failing tier picks out 80 deployments in 20,000 whose intervals cover 80%
-  (64 of 80), where the 1,016 above the range covered 95.4%. Of the 80, 54 have a fitted slope
-  within 0.1 of zero (43 covered) and 15 have one past the clip (12 covered).
-- At n = 250 and 500 the failing tier fires as often as the range did at 250 and half as often
-  at 500, and those intervals cover as well as the rest. The spread it reports is in the
-  re-solves -- the median ratio among them is 1.13 to 1.14 -- and three quarters or more of
-  those deployments have a fitted slope within 0.1 of zero (median absolute slope 0.05 to
-  0.06, against 0.26 to 0.30 overall). The target depends on the slope only through its
-  square, so there the first-order sensitivity the sandwich carries is near zero and the
-  second-order term, which the re-solves see, is what is left. With a first cohort of 25 or 50
-  subjects that term is large in the re-solves and does not show up as lost coverage.
+- At n = 250 and 500 the failing tier fires on 3.4% and 0.9% of deployments, a third and a
+  tenth as often as the range's failing side, and those intervals cover about as well as the
+  rest (the second figure is 173 deployments). The spread it reports is in the re-solves: the
+  median ratio among them is 1.16 to 1.17. More than four fifths of those deployments have a
+  fitted slope within 0.1 of zero (median absolute slope 0.04 to 0.05, against 0.26 to 0.30
+  overall). The target depends on the slope only through its square, so there the first-order
+  sensitivity the sandwich carries is near zero and the second-order term, which the re-solves
+  see, is what is left. With a first cohort of 25 or 50 subjects that term is large in the
+  re-solves and does not show up as lost coverage.
+- At n = 1,000 the failing tier fires on 9 deployments in 20,000, too few to read on their own.
+  Pooled over eight sets of draws (below) the runs it fails cover 77%.
 - The warning tier picks the same kind of deployment at all three sizes, and those intervals
-  cover 94.2% to 95.0%.
+  cover 93.7% to 95.0%.
 
 So a high-side finding reports a measured departure from linearity in the re-solves. It is a
 statement about coverage only as far as the re-solves' distribution is the estimator's -- the
-premise the tail gates rest on -- and on this design that holds at n = 1,000 and not at n = 250
-or 500. The change removes the runs flagged for their draws; it does not make a high ratio a
-coverage statement.
+premise the tail gates rest on -- and on this design that does not hold at n = 250 or 500. The
+change removes the runs flagged for their draws; it does not make a high ratio a coverage
+statement.
 
-**Why the failing tier reads the ratio and not its bound.** Requiring the lower bound itself to
-clear the fail limit was measured too. On the 20,000 deployments at n = 1,000 it failed 9 of the
-80 above (the rest of that group, which covers 80%, would read CERTIFIED with a caveat); at
-n = 250 and 500 it failed 3.4% and 0.9% in place of 10.3% and 4.3%. On the simulated ensembles
-of 100 pairs it failed 2%, 28% and 72% of those with a true ratio of 1.12, 1.16 and 1.20, in
-place of 43%, 88% and 98%. The rule as adopted takes the power, and at the small sizes fails no
-more runs than the range it replaces did.
+**Why every finding is judged at its bound.** An earlier form of the rule failed a run when its
+lower bound cleared the warn limit and the ratio itself was past the fail limit. That has more
+power at a given number of draws: on the simulated ensembles of 100 pairs it failed 43%, 88% and
+98% of those with a true ratio of 1.12, 1.16 and 1.20, against 2%, 28% and 72%. It was dropped
+because its failures belonged to the set of draws as much as to the dataset.
+
+- 200 deployments of the two-cohort design at n = 1,000 were each read on 40 independent sets
+  of 100 pairs, with the ratio over 5,000 pairs as the long-run value. No deployment had a
+  long-run ratio above the fail limit; 45 were between the warn and fail limits. The earlier
+  rule failed 17 of the 8,000 runs, on 7 deployments, none of them on more than 7 of its 40
+  sets. Judged at the bound, none failed.
+- In the same study the lower bound was above the long-run ratio on 6.5% of runs and the upper
+  bound below it on 7.2%, against a nominal 5%. Warnings came to 13.5 per 200 deployments, 99%
+  of them on a deployment whose long-run ratio is above the warn limit. Conservative findings
+  came to 7.1 per 200, 98% of them on a deployment whose long-run ratio is below the
+  conservative limit; such deployments were called on 63% of their sets. Two sets of draws
+  disagreed about a deployment's outcome 8.4% of the time, against 17.9% under the range.
+- The 20,000 deployments at n = 1,000 were read on eight sets of draws. The earlier rule would
+  have failed 695 of the 160,000 runs, and those intervals covered 90.9%. The 44 of them that
+  fail at the bound covered 77% (34 of 44). The other 651 covered 91.9%, which is about the
+  coverage their CAVEAT line quotes for a ratio of that size. Warned runs with a ratio under the
+  fail limit covered 93.5%. So at this size the bound separates the runs whose intervals cover
+  worst, and the ratio alone does not.
+- One set of draws is not enough to see that. On the package's default set the earlier rule's
+  80 failures covered 80% (64 of 80); on the other seven sets they covered 90% to 95%. Of those
+  80 deployments, 15 have a ratio above the fail limit over 5,000 pairs.
+
+The price is the power given up between the fail limit and a ratio of about 1.2 at the default
+number of draws (table above). Those runs read CERTIFIED with a CAVEAT line that quotes a
+coverage below the failing level and says that more draws would settle it.
 
 **Caveats.**
 
 - The limits carry the floors' coverage scale, which is a choice of tolerance, not a calibration
   against outcomes; the confidence level and the resample count are defaults.
-- The bound is a resampling percentile, which is too narrow when there are few directions. At 15
-  pairs, re-solves with a true ratio of 1.02 whose excess was independent of the linear draw
-  failed on 3% of ensembles, and 8% at a true ratio of 1.04; at 100 pairs those rates are 0 and
-  2%.
+- The bound is a resampling percentile, which is somewhat too narrow: in the seed study it
+  missed the long-run ratio on 6.5% and 7.2% of runs per side, not 5%. It is narrower still
+  with few directions. Re-solves with a true ratio at the fail limit whose excess was
+  independent of the linear draw failed on 6% of ensembles of 100 pairs and 9% of ensembles of
+  15; at the warn limit 6% and 8% were flagged.
+- The seed study and the eight-set comparison are one design at one sample size.
 - The gate sees few of the deployments of the two-cohort design in which the fitted slope is
   past its clip, where the adjusted SE treats the policy as fixed. Those intervals cover 91.1%
   at n = 1,000 (19.5% of deployments) and 81.3% at n = 5,000 (2.5%). At n = 1,000 the gate
-  fails 15 of those 3,907 deployments and warns on 19 more: unless the slope is close to the
+  fails 3 of those 3,907 deployments and warns on 31 more: unless the slope is close to the
   clip, the re-solves stay past it as well. Nothing else in the suite separates them: in the
-  n = 1,000 rerun 35 of the 37 such runs read CERTIFIED.
+  n = 1,000 rerun 36 of the 37 such runs read CERTIFIED.
 - The exact check's comparison is now per target. Its joint range covered every linear
   combination of the targets; a distortion that no single reported target shows is no longer
   judged, as it never was by the bootstrap.
@@ -1376,6 +1440,11 @@ more runs than the range it replaces did.
   measured under the range and are left as recorded. The ADS-142 cells are not re-read here.
 
 **Names.** `failure_drivers` and `warning_drivers` keep `se_ratio_above` and `se_ratio_below`;
-`se_ratio_above` now appears in `warning_drivers` at its warning tier, as `mean_shift` does.
+`se_ratio_above` now appears in `warning_drivers` at its warning tier, as `mean_shift` does, and
+the warning tier's sentence is emitted whatever decided the check's status.
 `se_ratio_band_unevaluable_targets` is kept and equals the new `se_ratio_unjudged_targets`.
-The exact check's `se_ratios_within_tolerance` now records the per-target gate's outcome.
+The exact check's `se_ratios_within_tolerance` now records the per-target gate's outcome. The
+summary's key for the `bootstrap` certification basis reads "the bootstrap comparison ran and
+nothing in it failed": a warning-tier width finding leaves the verdict CERTIFIED without the
+variance having been confirmed (`variance_confirmed` is false), so the key no longer says the
+standard errors agreed.

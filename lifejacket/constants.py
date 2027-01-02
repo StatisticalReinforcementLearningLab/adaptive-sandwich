@@ -72,9 +72,12 @@ class DiagnosticVerdicts:
     adjusted sandwich variance?" (the estimate and the classical sandwich are computed
     regardless; the verdict says nothing about the classical sandwich's own accuracy):
 
-    - CERTIFIED: report it. Everything gated passed; see DiagnosticReport.verdict_basis for
-      whether the multiplier bootstrap verified the SEs directly ("bootstrap") or the run was
-      quiet enough that the calibrated a_{j,l} screen never called for it ("screen").
+    - CERTIFIED: report it. Nothing gated failed; see DiagnosticReport.verdict_basis for
+      whether the multiplier bootstrap ran and nothing in it failed ("bootstrap") or the run
+      was quiet enough that the calibrated a_{j,l} screen never called for it ("screen"). A
+      warning-tier finding in the bootstrap leaves the verdict CERTIFIED with a CAVEAT line,
+      so the "bootstrap" basis alone does not say the standard errors agreed:
+      variance_confirmed does.
     - CONSERVATIVE: report it, with the caveat that the variance may be inflated
       -- the
       calibrated conservatism signals fired (bootstrap SEs confidently below the reported

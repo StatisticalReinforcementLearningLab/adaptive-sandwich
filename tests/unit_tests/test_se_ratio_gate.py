@@ -12,7 +12,8 @@ and a real excess of the same size was often missed.
 Sections 1-3 are exact properties on hand-built ensembles. Section 4 measures RATES: over many
 independent ensembles, how often the gate is quiet when the draws are linear or nearly so, and
 how often it fires when they spread enough to cost coverage, next to the same rates for the
-range it replaced. Sections 5 and 6 run the real checks and the verdict.
+range it replaced. Sections 5 and 6 run the real checks and the verdict, and section 7 covers
+ensembles in which some re-solves failed.
 """
 
 import dataclasses
@@ -42,8 +43,22 @@ def _standard_normal_draws(num_directions, seed, paired=True):
     return np.concatenate([half, -half]) if paired else half
 
 
-def _read(linear, resolved, pattern, *, exact_sd=1.0, se=1.0, seed=0, config=CONFIG):
-    """_se_ratio_readings for one target, "t", as {reading: value}."""
+def _read(
+    linear,
+    resolved,
+    pattern,
+    *,
+    exact_sd=1.0,
+    se=1.0,
+    seed=0,
+    config=CONFIG,
+    censored_linear=None,
+    censored_pattern=(),
+):
+    """
+    _se_ratio_readings for one target, "t", as {reading: value}. censored_linear and
+    censored_pattern are the linearized draws and (sign, direction) of failed re-solves.
+    """
     readings = d._se_ratio_readings(
         np.asarray(linear, dtype=float)[:, None],
         np.asarray(resolved, dtype=float)[:, None],
@@ -53,6 +68,10 @@ def _read(linear, resolved, pattern, *, exact_sd=1.0, se=1.0, seed=0, config=CON
         ["t"],
         config,
         seed,
+        censored_linear_rows=None
+        if censored_linear is None
+        else np.asarray(censored_linear, dtype=float)[:, None],
+        censored_pattern=censored_pattern,
     )
     return {key: values["t"] for key, values in readings.items()}
 
@@ -265,8 +284,9 @@ def test_coverage_and_se_ratio_convert_both_ways():
 
 
 # ---------------------------------------------------------------------------
-# 3. The decision. A warning needs confidence that the ratio is past the warn limit; a failure
-#    needs that and an estimate past the fail limit; the conservative call needs confidence.
+# 3. The decision. Every finding needs confidence: a warning that the ratio is past the warn
+#    limit, a failure that it is past the fail limit, the conservative call that it is under
+#    the conservative limit. The estimate alone decides nothing.
 # ---------------------------------------------------------------------------
 
 
@@ -279,8 +299,12 @@ def test_coverage_and_se_ratio_convert_both_ways():
         # Confidently past the warn limit, estimate short of the fail limit.
         (1.08, 1.05, 1.11, (True, False, False)),
         (1.10, 1.09, 1.11, (True, False, False)),
-        # Confidently past the warn limit, and estimated past the fail limit.
-        (1.13, 1.05, 1.20, (True, True, False)),
+        # Estimated past the fail limit, confidently past only the warn limit: a warning. This
+        # is the case a failure on the estimate decided by the luck of the draws.
+        (1.13, 1.05, 1.20, (True, False, False)),
+        (1.30, 1.11, 1.50, (True, False, False)),
+        # Confidently past the fail limit.
+        (1.20, 1.12, 1.30, (True, True, False)),
         (1.40, 1.25, 1.60, (True, True, False)),
         # Estimated past the fail limit, but the draws cannot rule out a ratio under the warn
         # limit: an estimate this uncertain fires nothing.
@@ -300,7 +324,9 @@ def test_the_three_findings(corrected, lower, upper, expected):
 def test_the_limits_themselves_do_not_fire():
     assert _decide(FAIL_LIMIT, WARN_LIMIT, 1.3) == (False, False, False)
     assert _decide(FAIL_LIMIT, WARN_LIMIT + 1e-9, 1.3) == (True, False, False)
-    assert _decide(FAIL_LIMIT + 1e-9, WARN_LIMIT + 1e-9, 1.3) == (True, True, False)
+    # The failing tier is decided by the bound, wherever the estimate is.
+    assert _decide(1.3, FAIL_LIMIT, 1.5) == (True, False, False)
+    assert _decide(1.3, FAIL_LIMIT + 1e-9, 1.5) == (True, True, False)
     assert _decide(0.8, 0.7, CONSERVATIVE_LIMIT) == (False, False, False)
     assert _decide(0.8, 0.7, CONSERVATIVE_LIMIT - 1e-9) == (False, False, True)
 
@@ -346,11 +372,30 @@ def test_one_unreadable_target_blocks_a_pass_but_not_a_finding():
 def test_the_findings_quote_the_target_that_decided_them():
     gate = d._evaluate_se_ratio_gate(
         _readings(
-            # "wide" has the highest ratio but is too uncertain to fire; "failing" failed;
-            # "warning" only warned; "narrow" is the conservative one.
-            {"wide": 1.50, "failing": 1.20, "warning": 1.08, "narrow": 0.70},
-            {"wide": 1.00, "failing": 1.10, "warning": 1.06, "narrow": 0.65},
-            {"wide": 2.00, "failing": 1.30, "warning": 1.10, "narrow": 0.75},
+            # "wide" has the highest ratio but is too uncertain to fire; "unsettled" has the
+            # next highest and only warned, its bound short of the fail limit; "failing"
+            # failed; "warning" only warned; "narrow" is the conservative one.
+            {
+                "wide": 1.50,
+                "unsettled": 1.30,
+                "failing": 1.20,
+                "warning": 1.08,
+                "narrow": 0.70,
+            },
+            {
+                "wide": 1.00,
+                "unsettled": 1.08,
+                "failing": 1.13,
+                "warning": 1.06,
+                "narrow": 0.65,
+            },
+            {
+                "wide": 2.00,
+                "unsettled": 1.50,
+                "failing": 1.30,
+                "warning": 1.10,
+                "narrow": 0.75,
+            },
         ),
         CONFIG,
     )
@@ -361,6 +406,7 @@ def test_the_findings_quote_the_target_that_decided_them():
     assert gate["se_ratio_gate_evaluable"] is True
     (failure,) = d._se_ratio_messages(gate, "bootstrap", "failure")
     assert "1.2 times the sandwich SE on failing" in failure
+    assert "at least 1.13 at 95% confidence, above its failure limit 1.12" in failure
     assert "anticonservative" in failure
     (conservative,) = d._se_ratio_messages(gate, "bootstrap", "conservative")
     assert "0.7 times the sandwich SE on narrow" in conservative
@@ -491,34 +537,69 @@ def test_a_spread_too_close_to_the_reported_se_to_matter_passes(ratio):
     assert rates["quiet"] >= 0.97
 
 
-def test_a_spread_that_costs_about_two_points_of_coverage_warns():
+def test_a_spread_that_costs_about_two_points_of_coverage_warns_and_does_not_fail():
     # A true ratio of 1.08 leaves a 95% interval 93.0% coverage: past the warning level
-    # (94.0%), short of the failing one (92.1%). Measured: a finding on 89%, a failure on 3%.
+    # (94.0%), short of the failing one (92.1%). Measured: a warning on 89%, a failure on none
+    # -- where the old range failed 22% of them.
     rates = _rates(_wider(1.08))
     assert rates["warned"] >= 0.75
-    assert rates["failed"] <= 0.15
+    assert rates["failed"] <= 0.03
     assert rates["conservative"] == 0.0
+    assert rates["old_above"] >= 0.10
+
+
+def test_a_spread_at_the_failing_limit_rarely_fails():
+    # A true ratio of 1.12, a hair past the failing limit (1.116). A failure here is decided
+    # by which draws came up, so it has to be rare: measured, 3%, with a warning on every
+    # ensemble. Failing on the estimate instead of its bound failed 43% of such ensembles, and
+    # the old range 33%.
+    rates = _rates(_wider(1.12))
+    assert rates["failed"] <= 0.12
+    assert rates["warned"] >= 0.97
+    assert rates["old_above"] >= 0.20
 
 
 @pytest.mark.parametrize(
-    "ratio, least_failed", [(1.16, 0.75), (1.20, 0.90), (1.30, 0.97)]
+    "ratio, least_failed, beats_the_old_range",
+    [(1.16, 0.15, False), (1.20, 0.50, False), (1.30, 0.93, True), (1.40, 0.98, True)],
 )
-def test_a_spread_that_costs_more_than_three_points_fails(ratio, least_failed):
-    # 90.9%, 89.8% and 86.8% coverage. Measured: failed on 88%, 98% and 100%, and flagged at
-    # one tier or the other on every ensemble -- against 48%, 59% and 83% for the old range.
+def test_a_spread_past_the_failing_limit_is_always_flagged_and_fails_once_the_draws_can_tell(
+    ratio, least_failed, beats_the_old_range
+):
+    # 90.9%, 89.8%, 86.8% and 83.8% coverage. Measured: flagged at one tier or the other on
+    # every ensemble, where the old range flagged 48%, 59%, 83% and 93%. FAILED on 29%, 67%,
+    # 99% and 100%: near the limit 100 pairs of draws cannot tell which side of it the ratio
+    # is on, so most of those runs carry the warning and its caveat instead, and fewer fail
+    # than under the old range. That is the price of a failure that does not depend on the
+    # draws, and more draws lower it.
     rates = _rates(_wider(ratio))
-    assert rates["failed"] >= least_failed
     assert rates["warned"] >= 0.99
-    assert rates["failed"] > rates["old_above"] + 0.10
+    assert rates["warned"] > rates["old_above"]
+    assert rates["failed"] >= least_failed
+    if beats_the_old_range:
+        assert rates["failed"] > rates["old_above"] + 0.02
 
 
-def test_spread_the_linearization_does_not_predict_at_all_still_fails():
-    # Independent noise on top of the linear prediction, SD ratio 1.22: the worst case for a
-    # reading that uses the linearized draws as its reference, because the excess is not a
-    # function of them. Measured: failed on 87%, against 82% for the old range.
-    rates = _rates(_noisier(0.7))
-    assert rates["failed"] >= 0.75
-    assert rates["failed"] >= rates["old_above"]
+def test_more_draws_settle_a_spread_the_default_number_could_not():
+    # The same true ratio of 1.16, on 400 pairs instead of 100. Measured: failed on 77%
+    # against 29%.
+    assert _rates(_wider(1.16), num_directions=400, num_ensembles=60)["failed"] >= 0.55
+
+
+@pytest.mark.parametrize(
+    "amount, least_warned, least_failed", [(0.7, 0.75, 0.35), (1.0, 0.95, 0.80)]
+)
+def test_spread_the_linearization_does_not_predict_at_all_is_flagged(
+    amount, least_warned, least_failed
+):
+    # Independent noise on top of the linear prediction, SD ratios 1.22 and 1.41: the worst
+    # case for a reading that uses the linearized draws as its reference, because the excess
+    # is not a function of them and dividing them out gains nothing. Measured: flagged on 87%
+    # and 99%, failed on 52% and 93%. The old range failed 82% and 100%, so for this kind of
+    # excess the gate fails fewer runs than the range did and reports the rest as warnings.
+    rates = _rates(_noisier(amount))
+    assert rates["warned"] >= least_warned
+    assert rates["failed"] >= least_failed
 
 
 @pytest.mark.parametrize("ratio, least", [(0.80, 0.70), (0.70, 0.97)])
@@ -531,12 +612,14 @@ def test_a_reported_se_that_is_far_too_wide_is_called_conservative(ratio, least)
 
 def test_the_rates_hold_at_the_exact_checks_fifteen_directions():
     # Fifteen antithetic pairs is check_exact_nonlinear_perturbations' default, where the old
-    # range ran from 0.66 to 1.39. Measured: linear quiet on 100%; a ratio of 1.3 failed on
-    # 87% (old range: 31%); a ratio of 0.7 conservative on 80% (old range: 35%).
+    # range ran from 0.66 to 1.39. Measured: linear quiet on 100%; a ratio of 1.3 flagged on
+    # 97% and failed on 26% (old range: 31%); a ratio of 1.8 failed on 86%; a ratio of 0.7
+    # conservative on 80% (old range: 35%).
     assert _rates(lambda linear, extra: linear, num_directions=15)["quiet"] == 1.0
     wide = _rates(_wider(1.30), num_directions=15)
-    assert wide["failed"] >= 0.70
-    assert wide["failed"] > wide["old_above"] + 0.25
+    assert wide["warned"] >= 0.85
+    assert wide["warned"] > wide["old_above"] + 0.40
+    assert _rates(_wider(1.80), num_directions=15)["failed"] >= 0.70
     narrow = _rates(_narrower(0.70), num_directions=15)
     assert narrow["conservative"] >= 0.65
     assert narrow["conservative"] > narrow["old_below"] + 0.25
@@ -692,11 +775,12 @@ def test_the_exact_check_passes_every_affine_run_across_seeds():
 @pytest.mark.parametrize(
     "ratio, status, most_misses",
     [
-        # Measured over these ten seeds: 10 of 10 passed; 9 of 10 warned; 9 of 10 failed (the
-        # other warned); 10 of 10 failed.
+        # Measured over these ten seeds: 10 of 10 passed; 9 of 10 warned (the other passed); 9
+        # of 10 warned (the other failed); 9 of 10 failed (the other warned); 10 of 10 failed.
         (1.02, CheckStatuses.PASSED, 0),
         (1.08, CheckStatuses.WARNING, 2),
-        (1.20, CheckStatuses.FAILED, 2),
+        (1.16, CheckStatuses.WARNING, 2),
+        (1.25, CheckStatuses.FAILED, 2),
         (1.30, CheckStatuses.FAILED, 0),
     ],
 )
@@ -710,7 +794,7 @@ def test_the_bootstrap_sorts_real_spread_excess_by_size_across_seeds(
         result = _bootstrap(g_tilde, stacks, B, V_hat, random_seed=seed)
         assert result.metrics["num_converged_trials"] == result.metrics["num_trials"]
         statuses.append(result.status)
-        if ratio >= 1.2:
+        if ratio >= 1.16:
             # Whatever the tier, a spread this far past the SE is never reported clean.
             assert result.status in (CheckStatuses.WARNING, CheckStatuses.FAILED)
             assert result.metrics["variance_confirmed"] is False
@@ -844,6 +928,7 @@ def _synthetic_bootstrap(warning_drivers, ratio=1.08, lower=1.05, shape=None):
         "se_ratio_corrected_by_target": {"theta_0": ratio},
         "se_ratio_corrected_lower_by_target": {"theta_0": lower},
         "se_ratio_warn_limit": WARN_LIMIT,
+        "se_ratio_fail_limit": FAIL_LIMIT,
         "se_ratio_confidence_level": 0.95,
     }
     if shape is not None:
@@ -867,6 +952,32 @@ def test_the_caveat_quotes_the_coverage_the_ratio_implies():
     assert "at least 1.05 at 95% confidence" in text
     assert (
         f"cover about {d.wald_coverage_at_se_ratio(1.08):.1%} rather than 95%" in text
+    )
+    # The estimate is short of the failing limit, so there is nothing more draws would settle.
+    assert "could not tell a caveat from a failure" not in text
+
+
+@pytest.mark.parametrize(
+    "check, setting",
+    [
+        ("multiplier_bootstrap", "num_bootstrap_draws"),
+        ("exact_nonlinear_perturbation", "num_exact_directions"),
+    ],
+)
+def test_the_caveat_says_when_more_draws_would_settle_a_failure(check, setting):
+    # A ratio past the failing limit whose bound is not: CERTIFIED with the caveat, which then
+    # quotes a coverage below the failing level. It has to say why that is not INVALID, and
+    # what would decide it.
+    result = _synthetic_bootstrap(["se_ratio_above"], ratio=1.13, lower=1.06)
+    result.name = check
+    report = _report({check: result})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    text = _next_step_text(report)
+    assert "their standard deviation is 1.13 times it" in text
+    assert (
+        "The ratio itself is past the failure limit 1.12 and its confidence bound is not, "
+        "so this run could not tell a caveat from a failure: a larger "
+        f"{setting} narrows the bound." in text
     )
 
 
@@ -909,3 +1020,292 @@ def test_no_width_caveat_for_a_conservative_se_ratio_alone():
     report = _report({"multiplier_bootstrap": check})
     assert report.verdict == DiagnosticVerdicts.CONSERVATIVE
     assert "spread wider" not in _next_step_text(report)
+
+
+def test_the_certification_basis_key_does_not_claim_the_standard_errors_agreed():
+    # A warn-tier width finding leaves the verdict CERTIFIED on the bootstrap's basis with the
+    # variance NOT confirmed, so the key for that basis cannot say the standard errors agreed.
+    meaning = d._BASIS_LEGEND[VerdictBases.BOOTSTRAP]
+    assert "agreed" not in meaning
+    assert "nothing in it failed" in meaning
+    assert "CAVEAT" in meaning
+
+
+def _narrow_bump(V_hat, height=0.55):
+    """Displaces the re-solved roots and spreads them about 1.07 times their predictions."""
+    w = math.sqrt(float(V_hat[0, 0]))
+    return lambda eta: eta + height * w * (1.0 - jnp.exp(-((eta / (0.5 * w)) ** 2)))
+
+
+@pytest.mark.parametrize(
+    "check", ["multiplier_bootstrap", "exact_nonlinear_perturbation"]
+)
+def test_a_warned_se_ratio_is_reported_when_another_gate_fails_the_check(check):
+    # The tail-coverage gate fails this run. The SE ratio's warning-tier finding is recorded
+    # in warning_drivers either way, and its sentence is the only place the run states what
+    # was measured, so it must not depend on which branch decided the status.
+    stacks, B, V_hat = _scalar_inputs()
+    g_tilde = _narrow_bump(V_hat)
+    if check == "multiplier_bootstrap":
+        result = _bootstrap(g_tilde, stacks, B, V_hat)
+        lead = "Bootstrap SE is"
+    else:
+        result = _exact_check(g_tilde, stacks, B, V_hat, num_exact_directions=60)
+        lead = "Re-solved SE is"
+    assert result.status == CheckStatuses.FAILED
+    assert "se_ratio_above" not in result.metrics["failure_drivers"]
+    assert "se_ratio_above" in result.metrics["warning_drivers"]
+    (message,) = [w for w in result.warnings if "sandwich SE" in w]
+    assert message.startswith(lead)
+    assert "above its warning limit 1.04" in message
+
+
+# ---------------------------------------------------------------------------
+# 7. Failed re-solves. The ratio is read on the converged trials, and dropping trials can move
+#    it either way -- UP when the dropped trials are large ones whose re-solves would have
+#    tracked their linear predictions. A high-side finding is therefore judged on a floor that
+#    no outcome of the failed re-solves could have put the full ensemble's ratio under.
+# ---------------------------------------------------------------------------
+
+
+def _mixed_ensemble(num_small=28, num_large=2, seed=0):
+    """
+    Re-solves that spread 1.2 times their linear predictions on `num_small` ordinary directions
+    and track them exactly on `num_large` large ones. Returns (linear, resolved, pattern) for
+    the antithetic ensemble with the large directions LAST within each sign.
+    """
+    rng = np.random.default_rng(seed)
+    half = np.concatenate([rng.standard_normal(num_small), np.full(num_large, 6.0)])
+    scale = np.concatenate([np.full(num_small, 1.2), np.ones(num_large)])
+    linear = np.concatenate([half, -half])
+    resolved = np.concatenate([scale * half, -scale * half])
+    return linear, resolved, _pattern(num_small + num_large)
+
+
+def _without_the_large_directions(linear, resolved, pattern, num_small=28):
+    """Split _mixed_ensemble into its converged part and its failed (large) part."""
+    large = np.array([direction >= num_small for _, direction in pattern])
+    converged_pattern = [
+        row for row, out in zip(pattern, large, strict=True) if not out
+    ]
+    failed_pattern = [row for row, out in zip(pattern, large, strict=True) if out]
+    return (
+        linear[~large],
+        resolved[~large],
+        converged_pattern,
+        linear[large],
+        failed_pattern,
+    )
+
+
+def test_dropping_failed_re_solves_cannot_create_a_high_side_finding():
+    linear, resolved, pattern = _mixed_ensemble()
+    # Every re-solve converged: the ensemble reads about 1.06, a warning at most.
+    whole = _read(linear, resolved, pattern)
+    assert whole["corrected"] == pytest.approx(1.06, abs=0.02)
+    assert _decide(whole["corrected"], whole["lower"], whole["upper"])[1] is False
+
+    kept_linear, kept_resolved, kept_pattern, failed_linear, failed_pattern = (
+        _without_the_large_directions(linear, resolved, pattern)
+    )
+    # The two large directions' re-solves failed. What is left spreads exactly 1.2 times its
+    # predictions, and read on its own -- as if the failed trials had never been run -- that
+    # is a confident failure.
+    alone = _read(kept_linear, kept_resolved, kept_pattern)
+    assert alone["lower"] == pytest.approx(1.2)
+    assert _decide(alone["corrected"], alone["lower"], alone["upper"]) == (
+        True,
+        True,
+        False,
+    )
+    # Read with the failed trials' linear predictions, the estimate is still the converged
+    # trials' 1.2, and the lower bound is no higher than the whole ensemble's ratio: nothing
+    # fires on the high side.
+    censored = _read(
+        kept_linear,
+        kept_resolved,
+        kept_pattern,
+        censored_linear=failed_linear,
+        censored_pattern=failed_pattern,
+    )
+    assert censored["corrected"] == pytest.approx(1.2)
+    assert censored["upper"] == pytest.approx(1.2)
+    assert censored["lower"] < whole["corrected"]
+    assert censored["lower"] < WARN_LIMIT
+    assert _decide(censored["corrected"], censored["lower"], censored["upper"]) == (
+        False,
+        False,
+        False,
+    )
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_the_lower_bound_is_under_the_ratio_any_outcome_of_the_failed_re_solves_gives(
+    seed, monkeypatch
+):
+    # With the resamples replaced by the ensemble itself, the lower bound IS the floor. Fill
+    # the failed re-solves in with anything -- their linear predictions, zeros, three times
+    # their predictions, noise -- and the full ensemble's ratio is at least that.
+    rng = np.random.default_rng(100 + seed)
+    num_directions, num_failed = 30, 7
+    half = rng.standard_normal(num_directions)
+    linear = np.concatenate([half, -half])
+    resolved = 1.1 * np.sinh(linear / 1.1) + 0.2
+    pattern = _pattern(num_directions)
+    failed = np.zeros(linear.size, dtype=bool)
+    failed[rng.choice(linear.size, size=num_failed, replace=False)] = True
+    kept_pattern = [row for row, out in zip(pattern, failed, strict=True) if not out]
+    failed_pattern = [row for row, out in zip(pattern, failed, strict=True) if out]
+    monkeypatch.setattr(
+        d,
+        "_direction_resamples",
+        lambda pattern, *args: [np.arange(len(pattern))] * 2,
+    )
+    floor = _read(
+        linear[~failed],
+        resolved[~failed],
+        kept_pattern,
+        censored_linear=linear[failed],
+        censored_pattern=failed_pattern,
+    )["lower"]
+    assert floor < _read(linear[~failed], resolved[~failed], kept_pattern)["corrected"]
+    spread_linear = np.std(linear, ddof=1)
+    for fill in (
+        linear[failed],
+        np.zeros(num_failed),
+        3.0 * linear[failed],
+        resolved[failed],
+        rng.standard_normal(num_failed) * 5.0,
+    ):
+        full = np.concatenate([resolved[~failed], fill])
+        assert np.std(full, ddof=1) / spread_linear >= floor - 1e-12
+
+
+def test_with_no_failed_re_solves_the_reading_is_unchanged():
+    linear = _standard_normal_draws(40, 2)
+    resolved = 1.1 * np.sinh(linear / 1.1)
+    plain = _read(linear, resolved, _pattern(40))
+    given_nothing = _read(
+        linear, resolved, _pattern(40), censored_linear=np.empty(0), censored_pattern=[]
+    )
+    assert given_nothing == plain
+    assert plain["lower"] < plain["corrected"] < plain["upper"]
+
+
+def test_a_real_excess_still_fails_beside_failed_re_solves():
+    # Re-solves that spread 1.5 times their predictions everywhere, the two largest pairs of a
+    # hundred failed: the floor gives up those four rows' share and is still far past the
+    # failing limit.
+    half = np.random.default_rng(5).standard_normal(100)
+    linear = np.concatenate([half, -half])
+    pattern = _pattern(100)
+    largest = set(np.argsort(np.abs(half))[-2:].tolist())
+    failed = np.array([direction in largest for _, direction in pattern])
+    reading = _read(
+        linear[~failed],
+        1.5 * linear[~failed],
+        [row for row, out in zip(pattern, failed, strict=True) if not out],
+        censored_linear=linear[failed],
+        censored_pattern=[row for row, out in zip(pattern, failed, strict=True) if out],
+    )
+    assert reading["corrected"] == pytest.approx(1.5)
+    assert FAIL_LIMIT < reading["lower"] < 1.5
+    assert _decide(reading["corrected"], reading["lower"], reading["upper"]) == (
+        True,
+        True,
+        False,
+    )
+
+
+def _fail_the_first_re_solves(monkeypatch, count):
+    """Report the first `count` re-solves as non-converged, leaving their values untouched."""
+    real_batched = d.solve_exact_perturbations_batched
+    real_serial = d.solve_exact_perturbation
+    still_to_fail = [count]
+
+    def fail_the_first_few(row):
+        if still_to_fail[0] > 0:
+            still_to_fail[0] -= 1
+            return dict(row, converged=False)
+        return row
+
+    monkeypatch.setattr(
+        d,
+        "solve_exact_perturbations_batched",
+        lambda *args, **kwargs: [
+            fail_the_first_few(row) for row in real_batched(*args, **kwargs)
+        ],
+    )
+    monkeypatch.setattr(
+        d,
+        "solve_exact_perturbation",
+        lambda *args, **kwargs: fail_the_first_few(real_serial(*args, **kwargs)),
+    )
+
+
+def _run(check, g_tilde, stacks, B, V_hat):
+    if check == "multiplier_bootstrap":
+        return _bootstrap(g_tilde, stacks, B, V_hat)
+    return _exact_check(
+        g_tilde,
+        stacks,
+        B,
+        V_hat,
+        num_exact_directions=60,
+        quantile_shift_tolerance_se=1e6,
+    )
+
+
+@pytest.mark.parametrize(
+    "check", ["multiplier_bootstrap", "exact_nonlinear_perturbation"]
+)
+def test_both_checks_hand_the_gate_their_failed_trials(check, monkeypatch):
+    # An affine run with three re-solves reported failed. The converged trials still read
+    # exactly 1, and so does the upper bound; the lower bound is under 1 because the three
+    # failed trials' linear predictions are in its denominator and nothing of theirs is in its
+    # numerator. Before the floor it read exactly 1 too.
+    stacks, B, V_hat = _scalar_inputs()
+    _fail_the_first_re_solves(monkeypatch, 3)
+    result = _run(check, _affine, stacks, B, V_hat)
+    metrics = result.metrics
+    assert metrics["num_trials"] - metrics["num_converged_trials"] == 3
+    assert metrics["se_ratio_corrected_by_target"]["theta_0"] == pytest.approx(
+        1.0, abs=1e-6
+    )
+    assert metrics["se_ratio_corrected_upper_by_target"]["theta_0"] == pytest.approx(
+        1.0, abs=1e-6
+    )
+    assert 0.9 < metrics["se_ratio_corrected_lower_by_target"]["theta_0"] < 0.999
+    assert not (metrics["se_ratio_warned"] or metrics["se_ratio_conservative"])
+    # Too many failures for a pass to stand, and none of it is an SE-ratio finding.
+    assert result.status == CheckStatuses.INDETERMINATE
+    assert metrics["failure_drivers"] == [] and metrics["warning_drivers"] == []
+
+
+@pytest.mark.parametrize(
+    "check", ["multiplier_bootstrap", "exact_nonlinear_perturbation"]
+)
+def test_a_failing_se_ratio_stands_beside_failed_re_solves(check, monkeypatch):
+    stacks, B, V_hat = _scalar_inputs()
+    _fail_the_first_re_solves(monkeypatch, 3)
+    result = _run(check, _spreading_map(1.40, V_hat), stacks, B, V_hat)
+    assert result.status == CheckStatuses.FAILED
+    assert result.metrics["failure_drivers"] == ["se_ratio_above"]
+    assert result.metrics["se_ratio_corrected_lower_by_target"]["theta_0"] > FAIL_LIMIT
+    (message,) = [w for w in result.warnings if "sandwich SE" in w]
+    assert "above its failure limit 1.12" in message
+
+
+def test_a_warned_se_ratio_is_reported_when_failed_re_solves_leave_the_check_undecided(
+    monkeypatch,
+):
+    # Three failed re-solves make the bootstrap INDETERMINATE. The warning-tier finding on the
+    # rest is still recorded and still stated.
+    stacks, B, V_hat = _scalar_inputs()
+    _fail_the_first_re_solves(monkeypatch, 3)
+    result = _bootstrap(_spreading_map(1.12, V_hat), stacks, B, V_hat)
+    assert result.status == CheckStatuses.INDETERMINATE
+    assert result.metrics["warning_drivers"] == ["se_ratio_above"]
+    assert result.metrics["failure_drivers"] == []
+    (message,) = [w for w in result.warnings if "sandwich SE" in w]
+    assert "above its warning limit 1.04" in message

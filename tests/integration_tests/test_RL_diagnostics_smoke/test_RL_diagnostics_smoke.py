@@ -91,13 +91,19 @@ def test_RL_diagnostics_multiplier_bootstrap_smoke(run_local_pipeline, tmp_path)
     # End-to-end pass with the frozen-score multiplier bootstrap forced on via a
     # diagnostic_config_pickle -- the exact wiring the ADS-142 bootstrap-validation cluster runs
     # use (docs/adr/0002). Few draws: this guards the plumbing and the check's output shape
-    # against the real simulator/estimator, not its statistical power.
+    # against the real simulator/estimator, not its statistical power. The second pass is kept
+    # small for the same reason; whether it is taken depends on the data.
     from lifejacket.diagnostics import DiagnosticConfig
 
     config_path = tmp_path / "bootstrap_config.pkl"
     with open(config_path, "wb") as f:
         pickle.dump(
-            DiagnosticConfig(multiplier_bootstrap="always", num_bootstrap_draws=25), f
+            DiagnosticConfig(
+                multiplier_bootstrap="always",
+                num_bootstrap_draws=25,
+                num_bootstrap_confirmation_draws=50,
+            ),
+            f,
         )
 
     run_local_pipeline(
@@ -119,7 +125,18 @@ def test_RL_diagnostics_multiplier_bootstrap_smoke(run_local_pipeline, tmp_path)
         report = pickle.load(f)
 
     boot = report.check_results["multiplier_bootstrap"]
-    assert boot.metrics["num_trials"] == 50  # 25 draws, paired +/-
+    # 25 draws, paired +/-, and 50 draws if the first 25 leave a question open.
+    if boot.metrics["num_passes"] == 1:
+        assert boot.metrics["num_trials"] == 50
+        assert "first_pass" not in boot.metrics
+    else:
+        assert boot.metrics["num_passes"] == 2
+        assert boot.metrics["num_trials"] == 100
+        assert boot.metrics["first_pass"]["num_trials"] == 50
+        assert boot.metrics["second_pass_reason"] in boot.message
+    assert (
+        report.monte_carlo_counts["num_bootstrap_passes"] == boot.metrics["num_passes"]
+    )
     assert set(boot.metrics["se_ratio_by_target"]) == set(report.target_labels)
     assert boot.metrics["multiplier_distribution"] == "rademacher"
     # The verdict itself is data-dependent; what must hold is that it is one of the defined

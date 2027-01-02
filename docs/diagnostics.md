@@ -532,7 +532,8 @@ stands: the batched path's verdict-equivalence is measured on clean fixtures onl
 ensemble with solves near the convergence boundary is unmeasured.
 
 This is the suite's answer to "certify this one dataset without a simulator." It draws
-`config.num_bootstrap_draws` (default `100`, paired `+/-`) multiplier vectors `nu_b` with iid
+`config.num_bootstrap_draws` (default `100`, paired `+/-`; `400` on a second pass, see "Two
+passes" below) multiplier vectors `nu_b` with iid
 mean-0/variance-1 entries (`config.bootstrap_multiplier_distribution`: `"rademacher"` default,
 `"mammen"` to match third moments, `"gaussian"` to match the direction sampler's own multiplier
 distribution -- the same law, not the same draws),
@@ -623,10 +624,15 @@ reported SE is covered by a 95% Wald interval with probability `2 Phi(1.96 / R) 
 | `se_ratio_conservative_limit` | `0.849` | `97.9%`, as far above 95% as the failing level is below | `se_ratio_conservative`: the **upper** bound is below it |
 
 Every finding is judged at its bound, so that it belongs to the dataset and not to the set
-of draws. A ratio estimated past the fail limit whose lower bound is not past it is a
-`warning`, and its CAVEAT line says that the run could not tell a caveat from a failure and
-that a larger `num_bootstrap_draws` (`num_exact_directions` for the exact check) narrows the
-bound. Failing on the estimate once the bound had cleared the warn limit was measured and
+of draws. A ratio estimated past the fail limit whose lower bound is past the warn limit and
+not the fail limit is a `warning`, and its CAVEAT line says that the run could not tell a
+caveat from a failure and names the setting that narrows the bound
+(`num_bootstrap_confirmation_draws` after a second pass, `num_bootstrap_draws` without one,
+`num_exact_directions` for the exact check). If the lower bound is not past the warn limit
+either, that pass reports nothing about the ratio, however high the estimate: the bootstrap
+then takes a second pass with more draws ("Two passes" below), and in the exact check, which
+has one pass, `se_ratio_corrected_by_target` next to its bounds is where to see it.
+Failing on the estimate once the bound had cleared the warn limit was measured and
 dropped: on 200 simulated deployments of the two-cohort validation design at n = 1,000, each
 read on 40 independent sets of draws, no deployment had a long-run ratio above the fail limit,
 yet that rule failed 17 of the 8,000 runs, and no deployment on more than half of its sets.
@@ -635,16 +641,71 @@ antithetic pairs a true ratio of `1.16` fails on 28% of ensembles and `1.20` on 
 reading `warning`; with 400 pairs `1.16` fails on 85% (the ADR 0002 addendum of 2027-01-01 has
 the numbers).
 
+**Two passes.** The suite gets that power back without charging every run for it. It runs
+this check with `num_bootstrap_draws` (100) and, when that pass's draws leave a question
+open, runs it again with `num_bootstrap_confirmation_draws` (400) and reports the second run
+(`check_multiplier_bootstrap_in_passes`). The draws leave a question open when
+
+- a gate that reads the re-solved draws reported a finding, at either tier: `failure_drivers`
+  or `warning_drivers` holds anything other than `solver_fragility`; or
+- some target's estimated SE ratio is outside `[se_ratio_conservative_limit,
+  se_ratio_warn_limit]` with nothing reported about it, so an estimate is past a limit that
+  its bound did not reach.
+
+The second run uses the same seed, and a sample of 400 draws begins with the sample of 100,
+so the second pass is the first one continued and is exactly this check at 400 draws. Two
+things follow. A run is flagged only if 400 draws alone would flag it, so the second pass
+never adds a finding that the larger size would not make. And the only runs the two passes
+read differently from 400 draws throughout are those whose first pass raised neither
+question.
+
+The second condition is what keeps those rare. Over 300 simulated ensembles per scenario the
+two passes failed exactly as often as 400 draws throughout (85% at a true ratio of `1.16`,
+100% at `1.20`, 92% for an excess of `1.22` independent of the linear draw), called `0.80`
+conservative on 99% against 100%, and warned within five points. Taking the second pass
+only on a finding gave 83% in place of 92% at `1.22` and 87% in place of 100% at `0.80`. No
+linear ensemble and none with a true ratio between `0.90` and `1.02` took a second pass; at
+`1.05` 65% did, and from `1.08` up nearly all.
+
+The cost is the first pass again plus the second on a run that takes one, and nothing on a
+run that does not. On 200 deployments of the two-cohort validation design at n = 1,000,
+where 45 have a long-run ratio between the warn and fail limits, 28% took the second pass and
+the study ran in 1.6 times the time of 100 draws throughout, against 3.2 times for 400
+throughout, with the same verdict on every deployment as 400 throughout. At n = 5,000, 3% took
+it.
+
+Failed re-solves alone do not bring a second pass. A first pass whose only complaint is how
+many re-solves failed (`indeterminate`, or `failed` with `solver_fragility` its only driver)
+is reported as it is, and so is one with too few converged re-solves to read. Those are
+statements about the solver and not about the spread of the draws, which is what the larger
+size was measured to settle. The failure-rate rule compares an exact binomial bound with
+`bad_direction_probability_target` and was set at the first pass's size, and four times the
+trials confirm rates that size leaves open: on one simulated deployment 4 of 200 re-solves
+failed (`indeterminate`, verdict NOT CERTIFIED) where 22 of 800 did (`failed`, verdict
+INVALID), with the converged draws' SE ratios within 3% of 1 at both sizes. Continuing such a
+run would apply that rule at a size it has not been examined at. Both readings say not to
+rely on the bootstrap. A finding from the draws beside failed re-solves still brings the
+second pass.
+
+`metrics["num_passes"]` is 1 or 2, `metrics["second_pass_reason"]` says why a second was
+taken, and `metrics["first_pass"]` keeps the first pass's status, drivers and SE-ratio
+readings; the check's row in the summary says that a second pass was taken. Set
+`num_bootstrap_confirmation_draws` at or below `num_bootstrap_draws` to turn the second pass
+off; a run that lowers `num_bootstrap_draws` for speed should lower it too. The exact check
+has one pass.
+
 What a finding on the high side does and does not say. It says the re-solved estimates spread
 further than the linearization predicts, by a measured amount and with confidence. It is a
 statement about the interval's coverage only as far as the re-solves' distribution is the
 estimator's, the premise the tail gates rest on too. On the two-cohort validation design that
-premise does not hold at small n: at n = 250 and 500 the failing tier fires on 3.4% and 0.9%
+premise does not hold at small n: at n = 250 and 500 the failing tier fires on 5.6% and 1.4%
 of deployments -- mostly those whose fitted policy parameter sits where the target's
 first-order sensitivity to it vanishes, so the re-solves show a second-order term the sandwich
-has no entry for -- and their intervals cover 94.4% and 93.6% of the time, against 95.4% and
-95.3% for all deployments. At n = 1,000 it fires on 9 of 20,000. The low-side finding held at
-every size: those intervals cover 99%.
+has no entry for -- and their intervals cover 94.6% and 93.8% of the time, against 95.4% and
+95.3% for all deployments. More draws establish that excess more often, and do not make it a
+coverage finding: a single pass of 100 draws fails 3.4% and 0.9% there. At n = 1,000 the
+failing tier fires on 8 of 20,000 deployments, and on none of 5,000 at n = 5,000. The low-side
+finding held at every size: those intervals cover 99%.
 
 The gate judges **each target**: a target with no identified variance (`se_l == 0`), or whose
 ratio has no bound, is listed in `se_ratio_unjudged_targets` (and, under its earlier name, in
@@ -677,7 +738,9 @@ the whole ensemble, otherwise the pinned lockstep batch width the batched driver
 fell back to the serial solver partway, this still names that width and a warning says so; see
 section 3c).
 `DiagnosticReport.monte_carlo_counts` carries `num_bootstrap_draws_executed` next to the planned
-`num_bootstrap_draws` for the same reason, whenever this check ran at all.
+`num_bootstrap_draws` for the same reason, whenever this check ran at all. It is the count of
+the pass that is reported: `num_bootstrap_passes` says whether that was the first or the
+second, whose planned size is `num_bootstrap_confirmation_draws`.
 
 **Status logic:** same confirmed-fragility rung first as the exact check's -- `failed` when the
 failure fraction's Clopper-Pearson lower bound clears `config.bad_direction_probability_target`

@@ -13,7 +13,9 @@ Sections 1-3 are exact properties on hand-built ensembles. Section 4 measures RA
 independent ensembles, how often the gate is quiet when the draws are linear or nearly so, and
 how often it fires when they spread enough to cost coverage, next to the same rates for the
 range it replaced. Sections 5 and 6 run the real checks and the verdict, and section 7 covers
-ensembles in which some re-solves failed.
+ensembles in which some re-solves failed. Section 8 covers the bootstrap's two passes: the
+first at num_bootstrap_draws, and a second at num_bootstrap_confirmation_draws when the first
+one's draws leave a question open.
 """
 
 import dataclasses
@@ -958,18 +960,24 @@ def test_the_caveat_quotes_the_coverage_the_ratio_implies():
 
 
 @pytest.mark.parametrize(
-    "check, setting",
+    "check, num_passes, setting",
     [
-        ("multiplier_bootstrap", "num_bootstrap_draws"),
-        ("exact_nonlinear_perturbation", "num_exact_directions"),
+        ("multiplier_bootstrap", 1, "num_bootstrap_draws"),
+        # After a second pass, the setting that sized the run being quoted.
+        ("multiplier_bootstrap", 2, "num_bootstrap_confirmation_draws"),
+        ("exact_nonlinear_perturbation", None, "num_exact_directions"),
     ],
 )
-def test_the_caveat_says_when_more_draws_would_settle_a_failure(check, setting):
+def test_the_caveat_says_when_more_draws_would_settle_a_failure(
+    check, num_passes, setting
+):
     # A ratio past the failing limit whose bound is not: CERTIFIED with the caveat, which then
     # quotes a coverage below the failing level. It has to say why that is not INVALID, and
     # what would decide it.
     result = _synthetic_bootstrap(["se_ratio_above"], ratio=1.13, lower=1.06)
     result.name = check
+    if num_passes is not None:
+        result.metrics["num_passes"] = num_passes
     report = _report({check: result})
     assert report.verdict == DiagnosticVerdicts.CERTIFIED
     text = _next_step_text(report)
@@ -1396,3 +1404,441 @@ def test_a_warned_se_ratio_is_reported_when_failed_re_solves_leave_the_check_und
     assert result.metrics["failure_drivers"] == []
     (message,) = [w for w in result.warnings if "sandwich SE" in w]
     assert "above its warning limit 1.04" in message
+
+
+# ---------------------------------------------------------------------------
+# 8. Two passes. The suite runs the bootstrap at num_bootstrap_draws and, when that pass's
+#    draws leave a question open, again at num_bootstrap_confirmation_draws, and reports the
+#    second run. A finding needs a confident bound, which 100 draws often cannot give; a run
+#    with nothing to find reads the same at either size and should not pay for the larger one.
+# ---------------------------------------------------------------------------
+
+_PASS_METRICS = ("num_passes", "second_pass_reason", "first_pass")
+
+
+def _in_passes(g_tilde, stacks, B, V_hat, **config):
+    return d.check_multiplier_bootstrap_in_passes(
+        g_tilde,
+        jnp.zeros(1),
+        np.zeros(1),
+        d.factor_bread(B),
+        stacks,
+        stacks.shape[0],
+        np.eye(1),
+        ["theta_0"],
+        V_hat,
+        d.DiagnosticConfig(nonlinear_solver_max_iterations=200, **config),
+    )
+
+
+def _first_pass(status, ratio=1.0, failed=(), warned=()):
+    """A first pass with these failure and warning drivers and this estimated SE ratio."""
+    return d.CheckResult(
+        name="multiplier_bootstrap",
+        status=status,
+        metrics={
+            "se_ratio_corrected_by_target": {"theta_0": ratio},
+            "failure_drivers": list(failed),
+            "warning_drivers": list(warned),
+        },
+    )
+
+
+@pytest.mark.parametrize("distribution", ["rademacher", "mammen", "gaussian"])
+def test_a_larger_sample_of_draws_begins_with_the_smaller_one(distribution):
+    # What makes the second pass the first pass continued: at one seed, the 400 draws start
+    # with the 100.
+    stacks, B, _ = _scalar_inputs()
+    bread = d.factor_bread(B)
+    small = d.sample_multiplier_perturbations(stacks, bread, 50, 100, 7, distribution)
+    large = d.sample_multiplier_perturbations(stacks, bread, 50, 400, 7, distribution)
+    for of_small, of_large in zip(small, large, strict=True):
+        np.testing.assert_array_equal(np.asarray(of_small), np.asarray(of_large)[:100])
+
+
+@pytest.mark.parametrize(
+    "first_pass, expected",
+    [
+        # Clean: nothing reported and the estimate inside the limits.
+        (_first_pass(CheckStatuses.PASSED, 1.0), ""),
+        (_first_pass(CheckStatuses.PASSED, WARN_LIMIT), ""),
+        (_first_pass(CheckStatuses.PASSED, CONSERVATIVE_LIMIT), ""),
+        # Nothing reported, but the estimate is past a limit its bound did not reach.
+        (_first_pass(CheckStatuses.PASSED, 1.06), "past the warning limit 1.04"),
+        (_first_pass(CheckStatuses.PASSED, 1.20), "past the warning limit 1.04"),
+        (_first_pass(CheckStatuses.PASSED, 0.80), "under the conservative limit 0.849"),
+        # A finding at either tier from any gate that reads the draws.
+        (
+            _first_pass(CheckStatuses.WARNING, 1.08, warned=["se_ratio_above"]),
+            "reported se_ratio_above",
+        ),
+        (
+            _first_pass(CheckStatuses.WARNING, 0.8, warned=["se_ratio_below"]),
+            "reported se_ratio_below",
+        ),
+        (
+            _first_pass(CheckStatuses.WARNING, 1.0, warned=["wald_width"]),
+            "reported wald_width",
+        ),
+        (
+            _first_pass(
+                CheckStatuses.FAILED,
+                1.3,
+                failed=["se_ratio_above"],
+                warned=["mean_shift"],
+            ),
+            "reported se_ratio_above, mean_shift",
+        ),
+        # ... including beside failed re-solves, whatever they made of the status.
+        (
+            _first_pass(CheckStatuses.INDETERMINATE, 1.08, warned=["se_ratio_above"]),
+            "reported se_ratio_above",
+        ),
+        (
+            _first_pass(
+                CheckStatuses.FAILED, 1.3, failed=["solver_fragility", "se_ratio_above"]
+            ),
+            "reported se_ratio_above",
+        ),
+        # Failed re-solves alone are not a question about the draws: too many to pass, ...
+        (_first_pass(CheckStatuses.INDETERMINATE, 1.0), ""),
+        # ... confirmed fragility, ...
+        (_first_pass(CheckStatuses.FAILED, 1.0, failed=["solver_fragility"]), ""),
+        # ... or an ensemble too thin to read.
+        (_first_pass(CheckStatuses.INDETERMINATE, math.nan), ""),
+    ],
+)
+def test_when_the_second_pass_is_taken(first_pass, expected):
+    reason = d._bootstrap_second_pass_reason(first_pass, CONFIG)
+    assert (expected in reason) if expected else (reason == "")
+
+
+@pytest.mark.parametrize("confirmation_draws", [0, 100])
+def test_a_second_pass_no_larger_than_the_first_is_off(confirmation_draws):
+    config = dataclasses.replace(
+        CONFIG, num_bootstrap_confirmation_draws=confirmation_draws
+    )
+    for first_pass in (
+        _first_pass(CheckStatuses.FAILED, 1.3, failed=["se_ratio_above"]),
+        _first_pass(CheckStatuses.PASSED, 1.06),
+    ):
+        assert d._bootstrap_second_pass_reason(first_pass, config) == ""
+
+
+def test_a_clean_first_pass_is_the_result():
+    stacks, B, V_hat = _scalar_inputs()
+    for g_tilde in (_affine, _spreading_map(1.02, V_hat)):
+        result = _in_passes(g_tilde, stacks, B, V_hat)
+        assert result.status == CheckStatuses.PASSED
+        assert result.metrics["num_passes"] == 1
+        assert result.metrics["second_pass_reason"] == ""
+        assert result.metrics["num_draws"] == CONFIG.num_bootstrap_draws == 100
+        assert "first_pass" not in result.metrics
+        assert result.message == ""
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_the_second_pass_is_the_check_at_the_larger_size(seed):
+    # A true ratio of 1.16 costs four points of coverage. The first 100 draws can only warn at
+    # these seeds; all 400 fail it. The result is exactly check_multiplier_bootstrap at 400
+    # draws, with the first pass kept beside it.
+    stacks, B, V_hat = _scalar_inputs()
+    g_tilde = _spreading_map(1.16, V_hat)
+    result = _in_passes(g_tilde, stacks, B, V_hat, random_seed=seed)
+    first = _bootstrap(g_tilde, stacks, B, V_hat, random_seed=seed)
+    assert first.status == CheckStatuses.WARNING
+    at_400 = d.check_multiplier_bootstrap(
+        g_tilde,
+        jnp.zeros(1),
+        np.zeros(1),
+        d.factor_bread(B),
+        stacks,
+        stacks.shape[0],
+        np.eye(1),
+        ["theta_0"],
+        V_hat,
+        d.DiagnosticConfig(
+            num_bootstrap_draws=400,
+            nonlinear_solver_max_iterations=200,
+            random_seed=seed,
+        ),
+    )
+    assert result.status == at_400.status == CheckStatuses.FAILED
+    assert result.warnings == at_400.warnings
+    assert result.criteria == at_400.criteria
+    assert {
+        key: value for key, value in result.metrics.items() if key not in _PASS_METRICS
+    } == at_400.metrics
+    assert result.metrics["num_draws"] == CONFIG.num_bootstrap_confirmation_draws == 400
+    assert result.metrics["num_passes"] == 2
+    reason = result.metrics["second_pass_reason"]
+    assert reason == "reported " + ", ".join(first.metrics["warning_drivers"])
+    kept = result.metrics["first_pass"]
+    assert kept["status"] == CheckStatuses.WARNING
+    assert kept["num_draws"] == 100
+    assert "se_ratio_above" in kept["warning_drivers"]
+    for key in (
+        "warning_drivers",
+        "failure_drivers",
+        "se_ratio_corrected_by_target",
+        "se_ratio_corrected_lower_by_target",
+        "se_ratio_corrected_upper_by_target",
+    ):
+        assert kept[key] == first.metrics[key]
+    assert result.message == (
+        f"Second pass: the first 100 draws {reason}, so the check was run again with 400 "
+        "draws, the first 100 among them, and that run is the one reported here."
+    )
+
+
+def test_a_failure_the_first_hundred_draws_got_by_chance_does_not_survive_the_rest():
+    # REGRESSION, in miniature, for the run that prompted the second pass: a true ratio of
+    # 1.12, at the failing limit and not past it. At this seed the first 100 draws read 1.16
+    # with a bound of 1.119, over the limit of 1.116 by 0.003, and the run was INVALID. The 400
+    # draws that begin with those 100 read 1.13 with a bound of 1.109: a caveat.
+    stacks, B, V_hat = _scalar_inputs()
+    g_tilde = _spreading_map(1.12, V_hat)
+    first = _bootstrap(g_tilde, stacks, B, V_hat, random_seed=29)
+    assert first.status == CheckStatuses.FAILED
+    assert first.metrics["failure_drivers"] == ["se_ratio_above"]
+    assert (
+        _report({"multiplier_bootstrap": first}).verdict == DiagnosticVerdicts.INVALID
+    )
+
+    result = _in_passes(g_tilde, stacks, B, V_hat, random_seed=29)
+    assert result.metrics["num_passes"] == 2
+    assert result.metrics["first_pass"]["status"] == CheckStatuses.FAILED
+    assert result.status == CheckStatuses.WARNING
+    assert result.metrics["failure_drivers"] == []
+    assert result.metrics["warning_drivers"] == ["se_ratio_above"]
+    lower = result.metrics["se_ratio_corrected_lower_by_target"]["theta_0"]
+    assert WARN_LIMIT < lower < FAIL_LIMIT
+    report = _report({"multiplier_bootstrap": result})
+    assert report.verdict == DiagnosticVerdicts.CERTIFIED
+    assert "CAVEAT: multiplier_bootstrap" in _next_step_text(report)
+
+
+def test_an_estimate_past_a_limit_takes_the_second_pass_without_a_finding():
+    # The first 100 draws report nothing -- the bound is short of the warning limit -- but put
+    # the ratio at 1.06, past it. That leaves a question open. The second pass has the
+    # confidence the first lacked, and warns.
+    stacks, B, V_hat = _scalar_inputs()
+    g_tilde = _spreading_map(1.06, V_hat)
+    first = _bootstrap(g_tilde, stacks, B, V_hat)
+    assert first.status == CheckStatuses.PASSED
+    assert first.metrics["se_ratio_corrected_by_target"]["theta_0"] > WARN_LIMIT
+    assert first.metrics["se_ratio_corrected_lower_by_target"]["theta_0"] < WARN_LIMIT
+
+    result = _in_passes(g_tilde, stacks, B, V_hat)
+    assert result.metrics["num_passes"] == 2
+    assert (
+        "estimated the SE ratio of theta_0 at 1.06, past the warning limit 1.04, without "
+        "the confidence to report it" in result.metrics["second_pass_reason"]
+    )
+    assert result.metrics["first_pass"]["status"] == CheckStatuses.PASSED
+    assert result.status == CheckStatuses.WARNING
+    assert result.metrics["warning_drivers"] == ["se_ratio_above"]
+    assert result.metrics["second_pass_reason"] in result.message
+
+
+def test_failed_re_solves_alone_do_not_bring_a_second_pass(monkeypatch):
+    # Three failed re-solves in 200 make the bootstrap INDETERMINATE on an exactly linear run.
+    # That is a statement about the solver, which the first pass has already made; the draws
+    # that did converge raise no question, so the first pass is the result.
+    stacks, B, V_hat = _scalar_inputs()
+    _fail_the_first_re_solves(monkeypatch, 3)
+    result = _in_passes(_affine, stacks, B, V_hat)
+    assert result.status == CheckStatuses.INDETERMINATE
+    assert result.metrics["failure_drivers"] == []
+    assert result.metrics["warning_drivers"] == []
+    assert result.metrics["num_passes"] == 1
+    assert result.metrics["num_draws"] == 100
+    assert result.message == ""
+
+
+def test_a_finding_beside_failed_re_solves_still_brings_the_second_pass(monkeypatch):
+    stacks, B, V_hat = _scalar_inputs()
+    _fail_the_first_re_solves(monkeypatch, 3)
+    result = _in_passes(_spreading_map(1.12, V_hat), stacks, B, V_hat)
+    assert result.metrics["num_passes"] == 2
+    assert result.metrics["first_pass"]["status"] == CheckStatuses.INDETERMINATE
+    assert result.metrics["first_pass"]["warning_drivers"] == ["se_ratio_above"]
+    assert result.metrics["second_pass_reason"] == "reported se_ratio_above"
+    assert result.metrics["num_draws"] == 400
+
+
+def test_with_the_second_pass_off_the_first_pass_is_the_result():
+    stacks, B, V_hat = _scalar_inputs()
+    result = _in_passes(
+        _spreading_map(1.30, V_hat),
+        stacks,
+        B,
+        V_hat,
+        num_bootstrap_confirmation_draws=0,
+    )
+    assert result.status == CheckStatuses.FAILED
+    assert result.metrics["num_passes"] == 1
+    assert result.metrics["num_draws"] == 100
+    assert "first_pass" not in result.metrics
+
+
+def test_the_suite_runs_the_bootstrap_in_passes():
+    stacks, B, V_hat = _scalar_inputs()
+    n = stacks.shape[0]
+    M_hat = V_hat * n
+
+    def suite(g_tilde, **config):
+        return d.run_diagnostic_suite(
+            g_tilde,
+            jnp.zeros(1),
+            B,
+            M_hat,
+            V_hat,
+            stacks,
+            beta_dim=0,
+            theta_dim=1,
+            num_subjects=n,
+            config=d.DiagnosticConfig(
+                num_directions=10,
+                multiplier_bootstrap="always",
+                nonlinear_solver_max_iterations=200,
+                **config,
+            ),
+        )
+
+    clean = suite(_affine)
+    assert clean.monte_carlo_counts["num_bootstrap_passes"] == 1
+    assert clean.monte_carlo_counts["num_bootstrap_draws_executed"] == 100
+    assert clean.monte_carlo_counts["num_bootstrap_confirmation_draws"] == 400
+
+    flagged = suite(_spreading_map(1.30, V_hat))
+    bootstrap = flagged.check_results["multiplier_bootstrap"]
+    assert bootstrap.metrics["num_passes"] == 2
+    assert bootstrap.metrics["first_pass"]["status"] == CheckStatuses.FAILED
+    assert bootstrap.status == CheckStatuses.FAILED
+    assert flagged.monte_carlo_counts["num_bootstrap_passes"] == 2
+    assert flagged.monte_carlo_counts["num_bootstrap_draws_executed"] == 400
+    assert flagged.monte_carlo_counts["num_bootstrap_draws"] == 100
+    assert flagged.verdict == DiagnosticVerdicts.INVALID
+    # The summary says a second pass was taken, on the bootstrap's row.
+    summary = " ".join(d.format_diagnostic_summary(flagged).split())
+    assert "Second pass: the first 100 draws reported se_ratio_above" in summary
+
+
+# Rates for the two passes, on ensembles of 400 antithetic pairs whose first 100 are the first
+# pass -- as in the check, where the larger sample begins with the smaller one.
+
+NUM_TWO_PASS_ENSEMBLES = 60
+
+
+def _two_pass_rates(resolve, num_ensembles=NUM_TWO_PASS_ENSEMBLES, first=100, full=400):
+    """
+    Shares of ensembles, as a dict: "second_pass"; the two passes' "failed", "warned" (either
+    tier) and "conservative"; the same for all `full` pairs read on every ensemble ("flat_...");
+    and "first_failed", the first pass's own failures.
+    """
+    first_rows = np.concatenate([np.arange(first), full + np.arange(first)])
+    names = ("warned", "failed", "conservative")
+    counts = dict.fromkeys(
+        ("second_pass", "first_failed", *names, *(f"flat_{name}" for name in names)), 0
+    )
+    for seed in range(num_ensembles):
+        rng = np.random.default_rng(10_000 + seed)
+        linear = rng.standard_normal(full)
+        extra = rng.standard_normal(full)
+        linear, extra = (
+            np.concatenate([linear, -linear]),
+            np.concatenate([extra, -extra]),
+        )
+        resolved = resolve(linear, extra)
+        at_first = _read(
+            linear[first_rows], resolved[first_rows], _pattern(first), seed=seed
+        )
+        at_full = _read(linear, resolved, _pattern(full), seed=seed)
+        found_first = _decide(
+            at_first["corrected"], at_first["lower"], at_first["upper"]
+        )
+        found_full = _decide(at_full["corrected"], at_full["lower"], at_full["upper"])
+        warned, failed, conservative = found_first
+        status = (
+            CheckStatuses.FAILED
+            if failed
+            else CheckStatuses.WARNING
+            if warned or conservative
+            else CheckStatuses.PASSED
+        )
+        first_pass = _first_pass(
+            status,
+            at_first["corrected"],
+            failed=["se_ratio_above"] if failed else [],
+            warned=[
+                *(["se_ratio_above"] if warned and not failed else []),
+                *(["se_ratio_below"] if conservative else []),
+            ],
+        )
+        second_pass = bool(d._bootstrap_second_pass_reason(first_pass, CONFIG))
+        final = found_full if second_pass else found_first
+        counts["second_pass"] += second_pass
+        counts["first_failed"] += failed
+        for name, fired, fired_flat in zip(names, final, found_full, strict=True):
+            counts[name] += fired
+            counts[f"flat_{name}"] += fired_flat
+    return {key: count / num_ensembles for key, count in counts.items()}
+
+
+@pytest.mark.parametrize(
+    "resolve",
+    [lambda linear, extra: linear, _wider(1.02), _narrower(0.95), _narrower(0.90)],
+)
+def test_linear_and_nearly_linear_runs_never_pay_for_a_second_pass(resolve):
+    rates = _two_pass_rates(resolve)
+    assert rates["second_pass"] == 0.0
+    assert rates["warned"] == rates["failed"] == rates["conservative"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "resolve, least_failed, most_first_failed",
+    [
+        # Measured on 300 ensembles: the two passes fail 85%, 100%, 92%; the first pass alone
+        # 28%, 72%, 46%.
+        (_wider(1.16), 0.70, 0.45),
+        (_wider(1.20), 0.97, 0.85),
+        (_noisier(0.7), 0.80, 0.62),
+    ],
+)
+def test_the_two_passes_fail_a_real_excess_as_often_as_the_larger_size_alone(
+    resolve, least_failed, most_first_failed
+):
+    rates = _two_pass_rates(resolve)
+    assert rates["failed"] >= least_failed
+    assert rates["failed"] == rates["flat_failed"]
+    assert rates["first_failed"] <= most_first_failed
+    assert rates["second_pass"] >= 0.98
+
+
+def test_the_two_passes_call_a_wide_se_conservative_as_often_as_the_larger_size_alone():
+    # Measured on 300 ensembles at a true ratio of 0.80: 99% in two passes, 100% at 400 draws
+    # throughout, 87% on the first pass alone.
+    rates = _two_pass_rates(_narrower(0.80))
+    assert rates["conservative"] >= 0.93
+    assert rates["flat_conservative"] - rates["conservative"] <= 0.04
+
+
+@pytest.mark.parametrize(
+    "resolve",
+    [
+        _wider(1.05),
+        _wider(1.08),
+        _wider(1.12),
+        _wider(1.30),
+        _narrower(0.85),
+        _noisier(0.3),
+        _noisier(0.5),
+    ],
+)
+def test_the_two_passes_never_add_a_finding_the_larger_size_would_not_make(resolve):
+    # The second pass IS the larger size, and a clean first pass reports nothing, so every
+    # finding of the two passes is one the larger size makes on the same draws.
+    rates = _two_pass_rates(resolve, num_ensembles=40)
+    for name in ("warned", "failed", "conservative"):
+        assert rates[name] <= rates[f"flat_{name}"]

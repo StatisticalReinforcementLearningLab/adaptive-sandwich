@@ -367,7 +367,23 @@ class DiagnosticConfig:
     # ensemble with solves near the convergence boundary, where a ~5e-7 perturbation could flip
     # a convergence flag, is unmeasured. Pass "off" to opt out.
     multiplier_bootstrap: str = "auto"
+    # The bootstrap runs in up to two passes (check_multiplier_bootstrap_in_passes). The first
+    # uses num_bootstrap_draws. When its draws leave a question open -- a gate that reads them
+    # reported a finding, or a target's estimated SE ratio is past a limit its bound did not
+    # reach -- the check is run again with num_bootstrap_confirmation_draws, and the second run
+    # is the one reported. The draws of the second run begin with those of the first, so it is
+    # the first pass continued, not a second opinion. Failed re-solves alone do not bring a
+    # second pass (_bootstrap_second_pass_reason).
+    # Why two sizes: a finding is judged at a confidence bound on the SE ratio, and at 100
+    # draws that bound is wide -- a true ratio of 1.16, which costs four points of coverage,
+    # fails 28% of the time at 100 draws and 85% at 400 -- while a run with nothing to find
+    # reads the same at either size and should not pay for the larger one. Measured on
+    # simulated ensembles, the two passes fail exactly as often as 400 draws for every run
+    # would, call conservative within a point of it and warn within five, and take the second
+    # pass on no linear or nearly linear run (ADR 0002, addendum of 2027-01-01). A value at or
+    # below num_bootstrap_draws turns the second pass off.
     num_bootstrap_draws: int = 100
+    num_bootstrap_confirmation_draws: int = 400
     bootstrap_screen_a_jl_threshold: float = 0.05
     # "rademacher" (default) | "mammen" | "gaussian". Mammen's two-point distribution also
     # matches third moments (better for skewed per-subject contributions); "gaussian" matches
@@ -1269,11 +1285,18 @@ def _location_next_step_lines(report: DiagnosticReport) -> list[str]:
 
 
 # The setting that sizes each re-solve check's ensemble, which the width caveat names when the
-# SE ratio is past its failing limit and the confidence bound is not.
+# SE ratio is past its failing limit and the confidence bound is not. A bootstrap that took its
+# second pass was sized by num_bootstrap_confirmation_draws (_se_ratio_draw_setting).
 _SE_RATIO_DRAW_SETTINGS = {
     "multiplier_bootstrap": "num_bootstrap_draws",
     "exact_nonlinear_perturbation": "num_exact_directions",
 }
+
+
+def _se_ratio_draw_setting(check_name: str, metrics: dict[str, Any]) -> str:
+    if check_name == "multiplier_bootstrap" and metrics.get("num_passes") == 2:
+        return "num_bootstrap_confirmation_draws"
+    return _SE_RATIO_DRAW_SETTINGS[check_name]
 
 
 def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
@@ -1349,7 +1372,8 @@ def _width_caveat_lines(report: DiagnosticReport) -> list[str]:
             unsettled = (
                 f" The ratio itself is past the failure limit {fail_limit:.3g} and its "
                 "confidence bound is not, so this run could not tell a caveat from a "
-                f"failure: a larger {_SE_RATIO_DRAW_SETTINGS[name]} narrows the bound."
+                f"failure: a larger {_se_ratio_draw_setting(name, metrics)} narrows the "
+                "bound."
                 if ratio > fail_limit
                 else ""
             )
@@ -4474,7 +4498,9 @@ def _evaluate_se_ratio_gate(
     passed on most other ensembles. Judged at the bound it failed none. The price is power at
     a given number of draws: a true ratio of 1.16 fails on 28% of ensembles of 100 antithetic
     pairs where the other rule failed 88%, and the rest carry the warning and its CAVEAT line
-    (ADR 0002, addendum of 2027-01-01).
+    (ADR 0002, addendum of 2027-01-01). The bootstrap buys that power back with draws: a first
+    pass that reports a finding, or estimates a ratio past a limit, is continued to 400 pairs,
+    where 1.16 fails on 85% (check_multiplier_bootstrap_in_passes).
 
     Under an affine estimating equation the ratio and both bounds are exactly
     exact SD(linearized) / SE -- 1 in the pipeline -- so nothing fires at any number of draws.
@@ -5356,6 +5382,10 @@ def check_multiplier_bootstrap(
     A high non-convergence rate across draws is itself evidence of solver-level fragility
     under resampling-scale perturbations -> INDETERMINATE.
 
+    This is ONE pass, at config.num_bootstrap_draws. The suite calls
+    check_multiplier_bootstrap_in_passes, which runs it again at
+    config.num_bootstrap_confirmation_draws when the first pass's draws leave a question open.
+
     The ensemble may be shorter than the plan: the sequential early stop (see
     _starvation_early_stop_reached) abandons the remaining draws once no completion of the
     ensemble could reach a computable bootstrap SE. That is status-preserving by construction, and
@@ -5930,6 +5960,168 @@ def check_multiplier_bootstrap(
         warnings=warnings_list,
         criteria=criteria,
     )
+
+
+# What the second pass keeps of the first, under metrics["first_pass"].
+_BOOTSTRAP_FIRST_PASS_KEYS = (
+    "num_draws",
+    "num_trials",
+    "num_converged_trials",
+    "failure_drivers",
+    "warning_drivers",
+    "se_ratio_corrected_by_target",
+    "se_ratio_corrected_lower_by_target",
+    "se_ratio_corrected_upper_by_target",
+)
+
+
+def _bootstrap_second_pass_reason(
+    first_pass: CheckResult, config: DiagnosticConfig
+) -> str:
+    """
+    Why a first bootstrap pass is not the last word, as a clause for the report, or "" when it
+    stands. The second pass is taken when the first pass's DRAWS leave a question open:
+
+      - a gate that reads the re-solved draws reported a finding, at either tier -- any entry
+        of failure_drivers or warning_drivers other than the re-solve failure rate; or
+      - some target's estimated SE ratio is outside [conservative limit, warn limit] with
+        nothing reported about it: an estimate past a limit that its confidence bound has not
+        reached, the case where the draws could not tell and more of them can.
+
+    The second condition is what keeps the two passes as sensitive as the larger size alone. A
+    finding needs a confident bound, and at the first pass's size a real excess often has the
+    estimate past the limit and the bound short of it: taking the second pass only on a finding
+    failed a true ratio of 1.22 on 83% of simulated ensembles, against 92% for 400 draws
+    throughout, and called a true 0.80 conservative on 87% against 100%. With this condition
+    the two passes failed exactly as often as the larger size in every scenario, called
+    conservative within a point of it, and warned within five points, the shortfall being runs
+    at the warning limit itself (ADR 0002, addendum of 2027-01-01). It costs a second pass on
+    runs whose ratio sits near a limit, and none on a linear or nearly linear run, whose
+    estimate is at 1.
+
+    A first pass whose only complaint is how many re-solves FAILED is reported as it is,
+    INDETERMINATE or FAILED: so is one too thin to read, or with a gate that could not be
+    evaluated. None of those is a question about the draws' distribution, which is what the
+    larger size was measured to settle. The failure-rate rungs compare an exact binomial bound
+    with bad_direction_probability_target and were set at the first pass's size; four times
+    the trials confirm rates that size leaves INDETERMINATE (4 failures in 200 trials and 22 in
+    800 on one simulated deployment: NOT CERTIFIED at the first size, INVALID at the second,
+    with the converged re-solves' SE ratios within 3% of 1 at both). Continuing such a run
+    would move that rule's operating point without its having been examined there, and failed
+    re-solves are the costly ones. Both readings say not to rely on the bootstrap.
+
+    Never taken when the second pass is not larger than the first.
+    """
+    if config.num_bootstrap_confirmation_draws <= config.num_bootstrap_draws:
+        return ""
+    metrics = first_pass.metrics
+    findings = list(
+        dict.fromkeys(
+            name
+            for name in (
+                *(metrics.get("failure_drivers") or ()),
+                *(metrics.get("warning_drivers") or ()),
+            )
+            if name != "solver_fragility"
+        )
+    )
+    if findings:
+        return f"reported {', '.join(findings)}"
+    conservative_limit, warn_limit, _ = _se_ratio_limits(config)
+    for target, ratio in (metrics.get("se_ratio_corrected_by_target") or {}).items():
+        if ratio is None or math.isnan(ratio):
+            continue
+        if ratio > warn_limit:
+            return (
+                f"estimated the SE ratio of {target} at {ratio:.3g}, past the warning limit "
+                f"{warn_limit:.3g}, without the confidence to report it"
+            )
+        if ratio < conservative_limit:
+            return (
+                f"estimated the SE ratio of {target} at {ratio:.3g}, under the conservative "
+                f"limit {conservative_limit:.3g}, without the confidence to report it"
+            )
+    return ""
+
+
+def check_multiplier_bootstrap_in_passes(
+    g_tilde: Callable[[jnp.ndarray], jnp.ndarray],
+    eta_hat: jnp.ndarray,
+    g0: np.ndarray,
+    bread_factored,
+    per_subject_stacks: np.ndarray,
+    num_subjects: int,
+    L: np.ndarray,
+    target_labels: list[str],
+    V_hat: np.ndarray,
+    config: DiagnosticConfig,
+    *,
+    resolve_noise_floor: ResolveNoiseFloor | None = None,
+) -> CheckResult:
+    """
+    check_multiplier_bootstrap with config.num_bootstrap_draws, and again with
+    config.num_bootstrap_confirmation_draws when the first pass's draws leave a question open
+    (_bootstrap_second_pass_reason). The result returned is the last pass run, unchanged but
+    for three metrics -- num_passes, second_pass_reason, and, after a second pass, first_pass
+    (the first pass's size, drivers and SE-ratio readings) -- and a message saying that a
+    second pass was taken and why.
+
+    The second pass is exactly check_multiplier_bootstrap at the larger size: the same seed,
+    whose draws begin with the first pass's (sample_multiplier_perturbations fills its sample
+    in order), so it continues the first pass and is not a second opinion on it. Two
+    consequences. A run is flagged by the two passes only if the larger size alone would flag
+    it, so the second pass cannot add a finding the larger size would not have made. And what
+    the two passes can miss is only a run whose first pass raised no question and which the
+    larger size would have flagged; the rule for taking the second pass is drawn to make that
+    rare.
+
+    The first pass's re-solves are run again inside the second, so a run that takes the second
+    pass costs the two sizes together.
+    """
+    arguments = (
+        g_tilde,
+        eta_hat,
+        g0,
+        bread_factored,
+        per_subject_stacks,
+        num_subjects,
+        L,
+        target_labels,
+        V_hat,
+    )
+    first_pass = check_multiplier_bootstrap(
+        *arguments, config, resolve_noise_floor=resolve_noise_floor
+    )
+    reason = _bootstrap_second_pass_reason(first_pass, config)
+    if not reason:
+        first_pass.metrics["num_passes"] = 1
+        first_pass.metrics["second_pass_reason"] = ""
+        return first_pass
+    logger.info(
+        "Multiplier bootstrap: the first %d draws %s; running the check again with %d draws.",
+        config.num_bootstrap_draws,
+        reason,
+        config.num_bootstrap_confirmation_draws,
+    )
+    result = check_multiplier_bootstrap(
+        *arguments,
+        dataclasses.replace(
+            config, num_bootstrap_draws=config.num_bootstrap_confirmation_draws
+        ),
+        resolve_noise_floor=resolve_noise_floor,
+    )
+    result.metrics["num_passes"] = 2
+    result.metrics["second_pass_reason"] = reason
+    result.metrics["first_pass"] = {
+        "status": first_pass.status,
+        **{key: first_pass.metrics.get(key) for key in _BOOTSTRAP_FIRST_PASS_KEYS},
+    }
+    result.message = (
+        f"Second pass: the first {config.num_bootstrap_draws} draws {reason}, so the check "
+        f"was run again with {config.num_bootstrap_confirmation_draws} draws, the first "
+        f"{config.num_bootstrap_draws} among them, and that run is the one reported here."
+    )
+    return result
 
 
 ###############################################################################
@@ -7072,18 +7264,20 @@ def run_diagnostic_suite(
                 g_tilde, eta_hat, g0, B_hat_np, bread_factored, L, V_hat, config
             )
         if run_bootstrap:
-            check_results["multiplier_bootstrap"] = check_multiplier_bootstrap(
-                g_tilde,
-                eta_hat,
-                g0,
-                bread_factored,
-                per_subject_stacks,
-                num_subjects,
-                L,
-                target_labels,
-                V_hat,
-                config,
-                resolve_noise_floor=resolve_noise_floor,
+            check_results["multiplier_bootstrap"] = (
+                check_multiplier_bootstrap_in_passes(
+                    g_tilde,
+                    eta_hat,
+                    g0,
+                    bread_factored,
+                    per_subject_stacks,
+                    num_subjects,
+                    L,
+                    target_labels,
+                    V_hat,
+                    config,
+                    resolve_noise_floor=resolve_noise_floor,
+                )
             )
 
         # local_nonlinearity and multiplier_bootstrap are two stages of ONE decision -- a
@@ -7238,13 +7432,18 @@ def run_diagnostic_suite(
         "num_directions": config.num_directions,
         "num_exact_directions": config.num_exact_directions or config.num_directions,
         "num_bootstrap_draws": config.num_bootstrap_draws,
+        "num_bootstrap_confirmation_draws": config.num_bootstrap_confirmation_draws,
     }
     bootstrap_result = check_results.get("multiplier_bootstrap")
     if bootstrap_result is not None:
+        # Of the pass that is reported: the second when one was taken (num_bootstrap_passes).
         monte_carlo_counts["num_bootstrap_draws_executed"] = int(
             bootstrap_result.metrics.get(
                 "num_draws_executed", config.num_bootstrap_draws
             )
+        )
+        monte_carlo_counts["num_bootstrap_passes"] = int(
+            bootstrap_result.metrics.get("num_passes", 1)
         )
 
     return DiagnosticReport(

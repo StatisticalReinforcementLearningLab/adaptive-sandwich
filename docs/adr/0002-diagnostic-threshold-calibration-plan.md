@@ -1247,9 +1247,13 @@ below). Every finding is judged at a confidence bound (`_evaluate_se_ratio_gate`
   CONSERVATIVE from the bootstrap; `failed` in the exact check when its solver is healthy, as
   before.
 
-A ratio estimated past the fail limit whose lower bound is not past it is a `warning`. Its
-CAVEAT line then says that the run could not tell a caveat from a failure and names the setting
-that would (`num_bootstrap_draws`, or `num_exact_directions` for the exact check).
+A ratio estimated past the fail limit whose lower bound is past the warn limit and not the
+fail limit is a `warning`. Its CAVEAT line then says that the run could not tell a caveat from
+a failure and names the setting that would (`num_bootstrap_draws`,
+`num_bootstrap_confirmation_draws` after a second pass, or `num_exact_directions` for the
+exact check). If the lower bound is not past the warn limit either, that pass reports nothing
+about the ratio, whatever the estimate; the bootstrap does not accept such a first pass ("Two
+passes" below).
 
 `check_exact_nonlinear_perturbations` takes the same per-target gate in place of its joint
 generalized-eigenvalue range. `se_ratios` and `se_ratio_null_band` are still reported by both
@@ -1331,7 +1335,8 @@ validation, re-read offline. Runs flagged by the SE comparison, old rule against
 | mixed-effects, n = 100 | 140 | 3 | 15 | 0 | 5 | 0 |
 
 The 300 learned-policy runs at n = 1,000 and n = 5,000 were then rerun end to end with this
-change (same seeds; estimates and variances unchanged). Verdicts, as certified / conservative /
+change, in a single pass of 100 draws (same seeds; estimates and variances unchanged; the two
+passes the suite now takes are under "Two passes" below). Verdicts, as certified / conservative /
 not certified / invalid, went from 169 / 20 / 0 / 11 to 189 / 10 / 0 / 1 at n = 1,000 and from
 87 / 11 / 0 / 2 to 94 / 6 / 0 / 0 at n = 5,000.
 
@@ -1419,6 +1424,150 @@ because its failures belonged to the set of draws as much as to the dataset.
 The price is the power given up between the fail limit and a ratio of about 1.2 at the default
 number of draws (table above). Those runs read CERTIFIED with a CAVEAT line that quotes a
 coverage below the failing level and says that more draws would settle it.
+
+**Two passes.** The bootstrap takes most of that price back with draws, and charges only the
+runs that need them. The suite runs the check with `num_bootstrap_draws` (100) and, when that
+pass's draws leave a question open, again with `num_bootstrap_confirmation_draws` (400), and
+reports the second run (`check_multiplier_bootstrap_in_passes`). The draws leave a question open
+when a gate that reads them reported a finding at either tier (any driver other than
+`solver_fragility`), or when some target's estimated ratio is outside the conservative and warn
+limits with nothing reported about it. The second run uses the same seed, and a sample of 400
+draws begins with the sample of 100, so it is the first pass continued and is exactly the check
+at 400 draws. A run is therefore flagged only if 400 draws alone would flag it, and the two
+passes can differ from 400 draws throughout only on a run whose first pass raised neither
+question.
+
+What more draws buy, on the simulated ensembles of the table above (share failed):
+
+| Re-solves | True SD ratio | Wald coverage | 100 pairs | 200 pairs | 400 pairs |
+| --- | --- | --- | --- | --- | --- |
+| linear | 1.00 | 95.0% | 0 | 0 | 0 |
+| wider, a function of the linear draw | 1.12 | 92.0% | 2% | 4% | 6% |
+| | 1.16 | 90.9% | 28% | 62% | 85% |
+| | 1.20 | 89.8% | 72% | 97% | 100% |
+| wider, independent of the linear draw | 1.22 | 89.2% | 52% | 68% | 92% |
+
+A linear run reads the same at any size, so 400 draws for every run would charge the runs with
+nothing to find for the power the others need. On the two-cohort design at n = 1,000 the
+analysis took 3.2 times as long with 400 draws as with 100.
+
+The two passes against 400 pairs for every ensemble, 300 ensembles per row whose first 100 pairs
+are the first pass:
+
+| Re-solves | True SD ratio | Second pass taken | Failed: two passes | 400 throughout | first pass alone | Warned only: two passes | 400 throughout | Conservative: two passes | 400 throughout |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| linear | 1.00 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| wider, a function of the linear draw | 1.02 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | 1.05 | 65% | 0 | 0 | 0 | 25% | 30% | 0 | 0 |
+| | 1.08 | 99% | 0 | 0 | 0 | 99% | 100% | 0 | 0 |
+| | 1.12 | 100% | 6% | 6% | 2% | 94% | 94% | 0 | 0 |
+| | 1.16 | 100% | 85% | 85% | 28% | 15% | 15% | 0 | 0 |
+| | 1.20 | 100% | 100% | 100% | 72% | 0 | 0 | 0 | 0 |
+| | 1.30 | 100% | 100% | 100% | 99% | 0 | 0 | 0 | 0 |
+| narrower, a function of the linear draw | 0.95 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | 0.90 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | 0.85 | 39% | 0 | 0 | 0 | 0 | 0 | 4% | 4% |
+| | 0.80 | 99% | 0 | 0 | 0 | 0 | 0 | 99% | 100% |
+| | 0.70 | 100% | 0 | 0 | 0 | 0 | 0 | 100% | 100% |
+| wider, independent of the linear draw | 1.04 | 49% | 0 | 0 | 0 | 4% | 5% | 0 | 0 |
+| | 1.12 | 93% | 7% | 7% | 5% | 80% | 83% | 0 | 0 |
+| | 1.22 | 100% | 92% | 92% | 46% | 8% | 8% | 0 | 0 |
+| | 1.41 | 100% | 100% | 100% | 95% | 0 | 0 | 0 | 0 |
+
+- The two passes failed exactly as often as 400 pairs throughout in every row, called
+  conservative within a point, and warned within five points, the shortfall being ensembles at
+  the warn limit itself.
+- No linear ensemble took a second pass, and none with a true ratio from 0.90 to 1.02.
+- The estimate is part of the rule for a reason. Taking the second pass only when the first
+  reported a finding failed the independent excess of 1.22 on 83% in place of 92%,
+  warned on the independent 1.12 on 40% in place of 83%, and called 0.80 conservative on 87% in
+  place of 100%: at 100 pairs a real excess often has its estimate past the limit and its
+  bound short of it, and that pass reports nothing.
+
+End to end on the two-cohort design, the 200 learned-policy deployments at n = 1,000 were run
+three ways with the same seeds:
+
+| Bootstrap | Certified / conservative / not certified / invalid | Second passes | Time |
+| --- | --- | --- | --- |
+| 100 draws throughout | 189 / 10 / 0 / 1 | | 1 |
+| 400 draws throughout | 188 / 12 / 0 / 0 | | 3.2 |
+| two passes | 188 / 12 / 0 / 0 | 56 | 1.6 |
+
+- Every deployment's verdict in two passes is the one 400 draws throughout gives. The 56 second
+  passes reproduce the 400-draw runs exactly, and the 144 single passes the 100-draw runs. One
+  deployment differs in status: its first pass raised no question (a ratio of 1.042) where 400
+  draws warn (1.059, lower bound 1.048).
+- 27 second passes followed a finding and 29 an estimate past a limit with nothing reported. By
+  first and second status: 21 warning and warning, 20 passed and passed, 9 passed then warning,
+  5 warning then passed, 1 failed then warning.
+- The one INVALID of the single pass (a ratio of 1.17 with a lower bound of 1.119) reads 1.105
+  with bounds of 1.075 and 1.133 on the 400 draws that begin with the same 100: CERTIFIED with
+  the CAVEAT line.
+- Three verdicts moved from CERTIFIED to CONSERVATIVE and one the other way, because more draws
+  find an overstated SE more often (next paragraph). All 12 CONSERVATIVE intervals covered, ten
+  of them from this gate.
+- 20 of the 188 CERTIFIED runs carry the CAVEAT line (18 of those intervals covered), and in
+  none is the ratio past the fail limit.
+- The tail-coverage gates warned on 4 deployments at 100 draws and on none at 400.
+
+At n = 5,000, 3 of the 100 deployments took a second pass, each for an estimate under the
+conservative limit, and one of them became CONSERVATIVE: 93 / 7 / 0 / 0, against 94 / 6 / 0 / 0
+in a single pass, in the same time to within 2%.
+
+Across sample sizes, the NumPy implementation was run with 400 pairs whose first 100 are the
+first pass: 20,000 deployments at each of the three smaller sizes and 5,000 at n = 5,000. Its
+ratios match the package's at both sizes on the 200 rerun deployments, and it models the SE
+ratio's gate alone. Share of deployments with each finding, and those intervals' coverage:
+
+| n | Second pass taken | Failed: one pass | two passes | 400 throughout | Warned only: one pass | two passes | 400 throughout | Conservative: one pass | two passes | 400 throughout |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 250 | 42% | 3.4%, cover 94.4% | 5.6%, cover 94.6% | 5.6% | 22.7% | 24.0%, cover 95.1% | 24.4% | 5.7% | 6.8%, cover 98.8% | 6.9% |
+| 500 | 44% | 0.9%, cover 93.6% | 1.4%, cover 93.8% | 1.4% | 23.3% | 27.7%, cover 95.0% | 28.2% | 5.6% | 7.0%, cover 98.8% | 7.1% |
+| 1,000 | 34% | 9 runs | 8 runs | 8 runs | 10.3% | 16.0%, cover 93.9% | 16.8% | 4.9% | 6.4%, cover 98.7% | 6.6% |
+| 5,000 | 4% | 0 | 0 | 0 | 0.12% | 0.16% | 0.16% | 1.2% | 2.1%, cover 96.2% | 2.2% |
+
+- The two passes fail exactly the deployments that 400 pairs throughout fail, at every size,
+  and warn and call conservative within a point of it.
+- More draws sharpen the limit recorded under "Does a finding track coverage?", they do not
+  cure it. At n = 250 and 500 the failing tier fires on 5.6% and 1.4% of deployments in two
+  passes, against 3.4% and 0.9% in one, and those intervals cover about as well as the rest
+  (94.6% and 93.8%, against 95.4% and 95.3% for all deployments). They are the same kind of
+  deployment as before: 82% and 94% have a fitted slope within 0.1 of zero, and the median
+  ratio among them is 1.15. The excess is in the re-solves, and the larger sample establishes
+  it more often. At n = 1,000 and 5,000 the failing tier is unchanged.
+- On this design at n = 250 to 1,000 a third to two fifths of deployments take the second pass,
+  since that many sit near a limit. At n = 5,000, 4% do.
+- At n = 5,000 the 104 intervals called conservative in two passes cover 96.2%, a sample too
+  small to tell 95% from 98%.
+
+The seed study above was repeated with 400 pairs (200 deployments, 20 sets each). No run failed
+under either rule. The lower bound was above the long-run ratio on 5.6% of runs and the upper
+bound below it on 6.4% (6.5% and 7.2% at 100 pairs). Deployments whose long-run ratio is below
+the conservative limit were called on 88% of their sets (63%). Two sets disagreed about a
+deployment's outcome 6.0% of the time (8.4%): more draws do not settle a deployment whose
+long-run ratio sits at a limit, and 45 of these 200 are between the warn and fail limits.
+
+Failed re-solves alone do not bring a second pass. A first pass whose only complaint is how many
+re-solves failed (`indeterminate`, or `failed` with `solver_fragility` its only driver) is
+reported as it is, and so is one too thin to read. The first version of the rule continued any
+pass that was not `passed`, and one simulated deployment of another design showed what that does:
+4 of its 200 re-solves failed at 100 draws (`indeterminate`, NOT CERTIFIED) and 22 of 800 at 400,
+where the exact binomial bound clears `bad_direction_probability_target` and the check is
+`failed` (INVALID). The converged draws' ratios were 0.976 to 0.991 at the first size and 0.981
+to 0.997 at the second, so nothing about their spread was in question. The failure-rate rule was
+set at the first pass's size; continuing such runs would move its operating point to a size it
+has not been examined at, on the runs whose re-solves cost the most. Both readings say not to
+rely on the bootstrap. Applied to the first passes stored with the 300 two-cohort deployments
+above, the narrowed rule takes the second pass on exactly the same deployments as the first
+version did, so the tables above stand.
+
+Limits of the two passes. A run that takes the second pass re-solves the first pass's draws
+again, so it costs both sizes together. Where a high-side finding is not a coverage finding,
+the second pass makes more of them (the table by sample size above). Of the readings short of a
+finding, only the SE ratio's estimate brings a second pass: a tail-coverage or mean-shift
+reading past its level without a finding does not. Whether the failure-rate rule should be
+read at the larger size is left open. The exact check has one pass. And the end-to-end
+comparison is one design at two sample sizes; the mixed-effects design was not rerun.
 
 **Caveats.**
 

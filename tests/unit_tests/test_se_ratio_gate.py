@@ -285,6 +285,102 @@ def test_coverage_and_se_ratio_convert_both_ways():
     assert d._se_ratio_at_wald_coverage(0.0) == math.inf
 
 
+@pytest.mark.parametrize(
+    "coverage", [5e-324, 1e-300, 1e-17, 1.1102230246251565e-16, 1e-12, 1e-8, 1e-5]
+)
+def test_a_tiny_coverage_has_a_finite_ratio_and_not_a_division_by_zero(coverage):
+    # 0.5 + 0.5 * coverage rounds to 0.5 below about 2e-16, where the normal quantile is 0.
+    # Near 1/2 the quantile is sqrt(2 pi) times the distance from 1/2, so the ratio is
+    # 1.96 / (sqrt(pi / 2) * coverage): huge, and positive.
+    ratio = d._se_ratio_at_wald_coverage(coverage)
+    assert ratio > 0
+    expected = 1.959963984540054 / (math.sqrt(math.pi / 2.0) * coverage)
+    if math.isfinite(expected):
+        assert ratio == pytest.approx(expected, rel=1e-9)
+    else:
+        assert ratio == math.inf
+
+
+@pytest.mark.parametrize("hand_over", [1e-4, 1.0 - 1e-4])
+def test_the_computations_agree_where_one_hands_over_to_the_next(hand_over):
+    # Neighboring floating-point numbers on either side of each hand-over give the same ratio.
+    at = d._se_ratio_at_wald_coverage(hand_over)
+    for neighbor in (math.nextafter(hand_over, 0.0), math.nextafter(hand_over, 1.0)):
+        assert d._se_ratio_at_wald_coverage(neighbor) == pytest.approx(at, rel=1e-10)
+
+
+def test_the_limits_at_the_default_floors_are_unchanged():
+    # The end cases are computed another way; an ordinary setting is not.
+    assert d._se_ratio_limits(d.DiagnosticConfig()) == (
+        0.8485641897007714,
+        1.0436094675785845,
+        1.1161865807084383,
+    )
+
+
+def test_a_coverage_just_under_one_has_a_ratio_and_not_an_error():
+    # 0.5 + 0.5 * coverage rounds to 1 here, where the normal quantile is undefined.
+    coverage = math.nextafter(1.0, 0.0)
+    ratio = d._se_ratio_at_wald_coverage(coverage)
+    assert 0.0 < ratio < 0.3
+    assert d.wald_coverage_at_se_ratio(ratio) == pytest.approx(coverage, abs=1e-15)
+
+
+def test_the_ratio_falls_as_the_coverage_rises_over_the_whole_range():
+    coverages = [
+        5e-324,
+        1e-300,
+        1e-17,
+        1e-12,
+        9.99e-5,
+        1e-4,
+        1.01e-4,
+        0.01,
+        0.5,
+        0.9,
+        0.95,
+        0.999,
+        1 - 1.01e-4,
+        1 - 1e-4,
+        1 - 9.9e-5,
+        1 - 1e-12,
+        math.nextafter(1.0, 0.0),
+    ]
+    ratios = [d._se_ratio_at_wald_coverage(coverage) for coverage in coverages]
+    assert all(a >= b for a, b in zip(ratios, ratios[1:], strict=False))
+    assert all(a > b for a, b in zip(ratios[2:], ratios[3:], strict=False))
+
+
+@pytest.mark.parametrize("tolerance", [9.0, 10.0, 10.2, 10.5, 11.0, 12.0, 40.0])
+def test_a_very_loose_failing_floor_gives_limits_and_not_a_crash(tolerance):
+    # A failing floor of 10.2 SE stands for a coverage of 1.1e-16, which used to divide by
+    # zero in both re-solve checks. No run can reach such a limit; the limits must still exist.
+    config = dataclasses.replace(CONFIG, mean_shift_tolerance_se=tolerance)
+    conservative, warn, fail = d._se_ratio_limits(config)
+    assert conservative == 0.0  # no ratio over-covers by 95 points
+    assert warn == WARN_LIMIT
+    assert fail > 1e12
+    gate = d._evaluate_se_ratio_gate(
+        {
+            "corrected": {"theta_0": 1.3},
+            "lower": {"theta_0": 1.2},
+            "upper": {"theta_0": 1.4},
+            "draw_noise": {"theta_0": 1.0},
+        },
+        config,
+    )
+    assert gate["se_ratio_warned"] is True
+    assert gate["se_ratio_failed"] is False
+
+
+def test_both_re_solve_checks_run_with_a_very_loose_failing_floor():
+    stacks, B, V_hat = _scalar_inputs()
+    for check in (_bootstrap, _exact_check):
+        result = check(_affine, stacks, B, V_hat, mean_shift_tolerance_se=10.2)
+        assert result.status == CheckStatuses.PASSED
+        assert result.metrics["se_ratio_fail_limit"] > 1e12
+
+
 # ---------------------------------------------------------------------------
 # 3. The decision. Every finding needs confidence: a warning that the ratio is past the warn
 #    limit, a failure that it is past the fail limit, the conservative call that it is under

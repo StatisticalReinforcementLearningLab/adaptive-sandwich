@@ -4441,14 +4441,34 @@ def wald_coverage_at_se_ratio(se_ratio: float) -> float:
 def _se_ratio_at_wald_coverage(coverage: float) -> float:
     """
     wald_coverage_at_se_ratio's inverse: the SE ratio that leaves a nominal-95% Wald interval
-    this coverage. 0 for a coverage of 1 or more, which no positive ratio reaches, and infinity
-    for one of 0 or less.
+    this coverage, 1.96 / Phi^{-1}((1 + coverage) / 2). 0 for a coverage of 1 or more, which no
+    positive ratio reaches, and infinity for one of 0 or less.
+
+    (1 + coverage) / 2 rounds at both ends of the range: to 1/2 for a coverage under about
+    2e-16, where the quantile is 0 and the division fails, and to 1 for a coverage within 1e-16
+    of 1, where the quantile is undefined. A failing floor of 10.2 SE stands for a coverage of
+    1.1e-16 and reached the first case. So within 1e-4 of either end it is not formed:
+
+      - near 0, the quantile's series at 1/2: with t = sqrt(2 pi) coverage / 2,
+        Phi^{-1}(1/2 + coverage / 2) = t + t^3 / 6 + 7 t^5 / 120 + ..., cut after the second
+        term, which at the hand-over is off by 1 part in 1e16;
+      - near 1, the upper quantile by symmetry, -Phi^{-1}((1 - coverage) / 2), whose argument
+        is exact there.
+
+    In between the direct form stands, so the limits at any ordinary setting are unchanged.
     """
     if not coverage < 1.0:
         return 0.0
     if not coverage > 0.0:
         return math.inf
-    return _WALD_Z / statistics.NormalDist().inv_cdf(0.5 + 0.5 * coverage)
+    if coverage < 1e-4:
+        t = math.sqrt(2.0 * math.pi) * 0.5 * coverage
+        quantile = t + t**3 / 6.0
+    elif 1.0 - coverage < 1e-4:
+        quantile = -statistics.NormalDist().inv_cdf(0.5 * (1.0 - coverage))
+    else:
+        quantile = statistics.NormalDist().inv_cdf(0.5 + 0.5 * coverage)
+    return _WALD_Z / quantile
 
 
 def _se_ratio_limits(config: DiagnosticConfig) -> tuple[float, float, float]:

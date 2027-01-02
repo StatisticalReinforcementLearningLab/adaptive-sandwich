@@ -4481,14 +4481,23 @@ def _se_ratio_limits(config: DiagnosticConfig) -> tuple[float, float, float]:
     0.979. So every gate that reads the interval holds it to one standard -- about 1 point of
     coverage lost to warn, about 3 to fail -- and the conservative call asks for about 3 points
     the other way.
+
+    The warn limit is never above the fail limit. Nothing stops a config from putting the
+    failing floor under the warning one (mean_shift_tolerance_se=0.10 beside the default
+    warning floor of 0.30 gives a fail limit of 1.005 under a warn limit of 1.044). The failing
+    floor is then the only one with anything to say, and the warn limit is the fail limit: the
+    gate fails at the limit the config asked for, a failed target is a warned one as for any
+    setting, and every reader of the warn limit -- the gate, its messages and summary rows, and
+    the rule for the bootstrap's second pass -- sees the limit that is in force.
     """
     warn_level = wald_coverage_at_bias(config.mean_shift_warn_tolerance_se)
     fail_level = wald_coverage_at_bias(config.mean_shift_tolerance_se)
     nominal = wald_coverage_at_bias(0.0)
+    fail_limit = _se_ratio_at_wald_coverage(fail_level)
     return (
         _se_ratio_at_wald_coverage(2.0 * nominal - fail_level),
-        _se_ratio_at_wald_coverage(warn_level),
-        _se_ratio_at_wald_coverage(fail_level),
+        min(_se_ratio_at_wald_coverage(warn_level), fail_limit),
+        fail_limit,
     )
 
 

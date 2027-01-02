@@ -20,6 +20,7 @@ one's draws leave a question open.
 
 import dataclasses
 import math
+import statistics
 
 import jax.numpy as jnp
 import numpy as np
@@ -309,13 +310,73 @@ def test_the_computations_agree_where_one_hands_over_to_the_next(hand_over):
         assert d._se_ratio_at_wald_coverage(neighbor) == pytest.approx(at, rel=1e-10)
 
 
-def test_the_limits_at_the_default_floors_are_unchanged():
-    # The end cases are computed another way; an ordinary setting is not.
-    assert d._se_ratio_limits(d.DiagnosticConfig()) == (
-        0.8485641897007714,
-        1.0436094675785845,
-        1.1161865807084383,
+@pytest.mark.parametrize(
+    "coverage", [1e-4, 1e-3, 0.5, 0.9, 0.921, 0.940, 0.95, 0.979, 0.999, 1.0 - 1.01e-4]
+)
+def test_an_ordinary_coverage_is_computed_as_before(coverage):
+    # The end cases are computed another way; between them the direct form stands, to the
+    # last bit on whatever platform this runs.
+    direct = d._WALD_Z / statistics.NormalDist().inv_cdf(0.5 + 0.5 * coverage)
+    assert d._se_ratio_at_wald_coverage(coverage) == direct
+
+
+def test_the_limits_at_the_default_floors():
+    assert d._se_ratio_limits(d.DiagnosticConfig()) == pytest.approx(
+        (0.8485641897, 1.0436094676, 1.1161865807), rel=1e-9
     )
+
+
+def test_a_failing_floor_under_the_warning_floor_fails_at_its_own_limit():
+    # Only the failing floor is set, and it lands under the default warning floor: the fail
+    # limit (1.005) is below where the warn limit would be (1.044). A ratio confidently past
+    # the fail limit must fail, so the warn limit is never above the fail limit.
+    config = dataclasses.replace(CONFIG, mean_shift_tolerance_se=0.10)
+    conservative, warn, fail = d._se_ratio_limits(config)
+    assert 1.0 < fail < 1.01
+    assert warn == fail
+    assert 0.99 < conservative < 1.0
+
+    def gate(corrected, lower, upper):
+        return d._evaluate_se_ratio_gate(
+            {
+                "corrected": {"theta_0": corrected},
+                "lower": {"theta_0": lower},
+                "upper": {"theta_0": upper},
+                "draw_noise": {"theta_0": 1.0},
+            },
+            config,
+        )
+
+    past = gate(1.02, 1.02, 1.03)
+    assert past["se_ratio_failed"] is True
+    assert past["se_ratio_warned"] is True  # failed implies warned
+    assert past["se_ratio_warn_limit"] == past["se_ratio_fail_limit"] == fail
+    # Not confidently past it: nothing, at either tier.
+    short = gate(1.02, 1.0, 1.04)
+    assert short["se_ratio_failed"] is False and short["se_ratio_warned"] is False
+    # ... and that estimate, past the limit in force with nothing reported, is a question
+    # for the bootstrap's second pass.
+    assert "past the warning limit 1" in d._bootstrap_second_pass_reason(
+        _first_pass(CheckStatuses.PASSED, 1.02), config
+    )
+
+
+def test_both_re_solve_checks_fail_at_a_failing_floor_under_the_warning_floor():
+    # A true ratio of 1.08 warns at the default floors. With the failing floor at 0.10 SE it
+    # is past the fail limit with confidence in the bootstrap, and 1.5 is in the exact check.
+    stacks, B, V_hat = _scalar_inputs()
+    for check, ratio in ((_bootstrap, 1.08), (_exact_check, 1.5)):
+        result = check(
+            _spreading_map(ratio, V_hat),
+            stacks,
+            B,
+            V_hat,
+            mean_shift_tolerance_se=0.10,
+        )
+        assert result.metrics["se_ratio_failed"] is True
+        assert result.metrics["se_ratio_warned"] is True
+        assert result.status == CheckStatuses.FAILED
+        assert "se_ratio_above" in result.metrics["failure_drivers"]
 
 
 def test_a_coverage_just_under_one_has_a_ratio_and_not_an_error():

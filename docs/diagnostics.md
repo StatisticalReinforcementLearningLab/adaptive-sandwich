@@ -623,6 +623,12 @@ reported SE is covered by a 95% Wald interval with probability `2 Phi(1.96 / R) 
 | `se_ratio_fail_limit` | `1.116` | `92.1%`, the mean shift's failing level | `se_ratio_failed`: the **lower** bound is above it |
 | `se_ratio_conservative_limit` | `0.849` | `97.9%`, as far above 95% as the failing level is below | `se_ratio_conservative`: the **upper** bound is below it |
 
+The limits move with the floors they are derived from (`mean_shift_warn_tolerance_se`,
+`mean_shift_tolerance_se`). The warn limit is never above the fail limit: a failing floor set
+under the warning floor leaves one limit, the fail limit, and the gate fails there. A failing
+floor too loose to stand for any coverage (past about 10 SE) gives an infinite fail limit,
+which no run reaches.
+
 Every finding is judged at its bound, so that it belongs to the dataset and not to the set
 of draws. A ratio estimated past the fail limit whose lower bound is past the warn limit and
 not the fail limit is a `warning`, and its CAVEAT line says that the run could not tell a

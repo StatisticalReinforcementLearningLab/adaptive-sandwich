@@ -4287,9 +4287,13 @@ def _se_ratio_readings(
     full ensemble's ratio is at least this: they add nothing to the numerator, and their
     linear predictions, which need no solve, stay in the denominator. Excluding trials
     therefore cannot raise the lower bound, so a high-side finding on a censored ensemble
-    stands. With no failed re-solves the floor is the ratio itself. The upper bound stays on
-    the matched ratio; a low-side finding on a censored ensemble is what censoring produces on
-    its own, and the checks' status logic treats it as such.
+    stands. With no failed re-solves the floor is the ratio itself. A resample's floor is
+    defined however few of its rows converged (zero with one or none), and every resample is
+    counted: the thin ones hold the smallest floors, so leaving them out would raise the
+    bound. The upper bound stays on the matched ratio, which a resample with fewer than
+    MIN_CONVERGED_TRIALS_FOR_ENSEMBLE converged rows cannot give; a low-side finding on a
+    censored ensemble is what censoring produces on its own, and the checks' status logic
+    treats it as such.
 
     "draw_noise" is the factor divided out: realized over exact SD(linearized). Every entry is
     NaN for a target with no identified SE; a ratio is NaN on an ensemble of fewer than
@@ -4329,15 +4333,19 @@ def _se_ratio_readings(
 
     def floor_ratios(converged_rows: np.ndarray, all_rows: np.ndarray) -> np.ndarray:
         # The least the ratio over all_rows can be, whatever its failed re-solves would have
-        # returned (see the docstring).
-        resolved = resolved_rows[converged_rows]
-        if resolved.shape[0] < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE:
+        # returned (see the docstring). Defined however few of all_rows converged -- zero with
+        # one or none -- and those resamples must be counted: they hold the smallest floors,
+        # and leaving them out would raise the bound.
+        if all_rows.size < MIN_CONVERGED_TRIALS_FOR_ENSEMBLE:
             return np.full(num_targets, math.nan)
-        spread_linear = spreads(all_linear_rows[all_rows])
-        spread_resolved = np.sqrt(
+        resolved = resolved_rows[converged_rows]
+        squared_deviations = (
             np.sum((resolved - resolved.mean(axis=0)) ** 2, axis=0)
-            / (all_rows.size - 1)
+            if resolved.shape[0] > 1
+            else np.zeros(num_targets)
         )
+        spread_linear = spreads(all_linear_rows[all_rows])
+        spread_resolved = np.sqrt(squared_deviations / (all_rows.size - 1))
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(
                 spread_linear > 0, spread_resolved / spread_linear, math.nan

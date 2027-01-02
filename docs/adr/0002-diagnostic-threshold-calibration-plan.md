@@ -1266,6 +1266,10 @@ which is at most the full ensemble's ratio whatever the failed re-solves would h
 they add nothing to the numerator, and their linear predictions, which need no solve, stay in
 the denominator. A high-side finding on a censored ensemble therefore stands, which the status
 logic of both checks already assumed. With no failed re-solves the floor is the ratio itself.
+Every resample counts toward the bound, however few of its trials converged: the floor is zero
+when one or none did, and those resamples hold the smallest floors. Leaving them out read fifteen
+pairs, two re-solving to 3.2 times their predictions and thirteen failed, as at least 1.17 at
+95% confidence; the same ensemble with the thirteen re-solved to zero reads at least 0.
 
 **Operating characteristics.** 300 simulated ensembles per row, in SE units, with linearized
 draws `N(0, 1)` and re-solves of known population standard deviation; "old" is the ratio as drawn

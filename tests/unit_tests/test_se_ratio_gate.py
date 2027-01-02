@@ -1181,6 +1181,93 @@ def test_the_lower_bound_is_under_the_ratio_any_outcome_of_the_failed_re_solves_
         assert np.std(full, ddof=1) / spread_linear >= floor - 1e-12
 
 
+def _two_wide_pairs_among_fifteen():
+    """
+    Fifteen antithetic pairs with linear predictions +-1. Two pairs re-solve to +-3.2 and the
+    other thirteen to zero, so the whole ensemble reads sqrt(4 x 3.2^2 / 30) = 1.168. Returns
+    (linear, resolved, pattern, wide), `wide` marking the four rows of the two wide pairs.
+    """
+    pattern = _pattern(15)
+    linear = np.array([sign for sign, _ in pattern])
+    wide = np.array([direction < 2 for _, direction in pattern])
+    resolved = np.where(wide, 3.2 * linear, 0.0)
+    return linear, resolved, pattern, wide
+
+
+def test_resamples_with_few_converged_rows_keep_their_small_floors():
+    # The thirteen zero pairs' re-solves failed. A resample draws neither wide pair 12% of
+    # the time and one of them 27% of the time, and its floor is then 0 or 0.83: small, and
+    # defined. Leaving those resamples out because fewer than three of their rows converged
+    # kept only resamples holding both wide pairs, whose floors start at 1.168, and turned an
+    # ensemble with no high-side finding into a confident failure.
+    linear, resolved, pattern, wide = _two_wide_pairs_among_fifteen()
+    whole = _read(linear, resolved, pattern)
+    assert whole["corrected"] == pytest.approx(math.sqrt(4 * 3.2**2 / 30))
+    assert whole["corrected"] > FAIL_LIMIT
+    assert whole["lower"] == pytest.approx(0.0, abs=1e-12)
+
+    censored = _read(
+        linear[wide],
+        resolved[wide],
+        [row for row, kept in zip(pattern, wide, strict=True) if kept],
+        censored_linear=linear[~wide],
+        censored_pattern=[
+            row for row, kept in zip(pattern, wide, strict=True) if not kept
+        ],
+    )
+    # The failed re-solves would have returned zero, so the floor of every resample is that
+    # resample's own ratio, and the bound is the whole ensemble's.
+    assert censored["lower"] == pytest.approx(whole["lower"], abs=1e-12)
+    assert _decide(censored["corrected"], censored["lower"], censored["upper"])[:2] == (
+        False,
+        False,
+    )
+
+
+@pytest.mark.parametrize("num_converged", [3, 4, 8, 20])
+@pytest.mark.parametrize("seed", range(3))
+def test_the_lower_bound_is_under_the_full_ensembles_however_many_re_solves_failed(
+    num_converged, seed
+):
+    # The real resamples this time, and as few as three converged rows of thirty. Both reads
+    # resample the same directions, so resample by resample the floor is at most the ratio
+    # the full ensemble would have given -- and so is its quantile, PROVIDED no resample is
+    # left out of either. Whatever the failed re-solves are filled in with, the censored
+    # lower bound is not above the full one.
+    rng = np.random.default_rng(300 + seed)
+    num_directions = 15
+    half = rng.standard_normal(num_directions)
+    linear = np.concatenate([half, -half])
+    resolved = 1.3 * np.sinh(linear / 1.1) + 0.2
+    pattern = _pattern(num_directions)
+    failed = np.ones(linear.size, dtype=bool)
+    failed[rng.choice(linear.size, size=num_converged, replace=False)] = False
+    kept_pattern = [row for row, out in zip(pattern, failed, strict=True) if not out]
+    failed_pattern = [row for row, out in zip(pattern, failed, strict=True) if out]
+    censored_lower = _read(
+        linear[~failed],
+        resolved[~failed],
+        kept_pattern,
+        censored_linear=linear[failed],
+        censored_pattern=failed_pattern,
+    )["lower"]
+    assert math.isfinite(censored_lower)
+    num_failed = int(failed.sum())
+    for fill in (
+        linear[failed],
+        np.zeros(num_failed),
+        3.0 * linear[failed],
+        resolved[failed],
+        rng.standard_normal(num_failed) * 5.0,
+    ):
+        full_lower = _read(
+            np.concatenate([linear[~failed], linear[failed]]),
+            np.concatenate([resolved[~failed], fill]),
+            [*kept_pattern, *failed_pattern],
+        )["lower"]
+        assert censored_lower <= full_lower + 1e-12
+
+
 def test_with_no_failed_re_solves_the_reading_is_unchanged():
     linear = _standard_normal_draws(40, 2)
     resolved = 1.1 * np.sinh(linear / 1.1)

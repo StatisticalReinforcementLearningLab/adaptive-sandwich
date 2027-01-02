@@ -604,10 +604,12 @@ floor instead,
 with `N` counting every executed trial. Whatever the failed re-solves would have returned, the
 full ensemble's ratio is at least this: they add nothing to the numerator, and their linear
 predictions, which need no solve, stay in the denominator. Excluding trials therefore cannot
-create a high-side finding or raise one a tier. With no failed re-solves the floor is the ratio
-itself and nothing changes. The estimate and the upper bound stay on the converged trials; a
-low-side finding on a censored ensemble is what censoring produces on its own, and the status
-logic treats it that way.
+create a high-side finding or raise one a tier. Every resample counts toward the bound, however
+few of its trials converged: its floor is still defined (zero when one or none did), and the
+resamples with few converged trials hold the smallest floors, so leaving them out would raise
+the bound. With no failed re-solves the floor is the ratio itself and nothing changes. The
+estimate and the upper bound stay on the converged trials; a low-side finding on a censored
+ensemble is what censoring produces on its own, and the status logic treats it that way.
 
 The limits are the coverage levels the other gates hold the interval to, written as a ratio of
 standard deviations: a centered normal estimate whose standard deviation is `R` times the

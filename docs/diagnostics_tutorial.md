@@ -462,11 +462,19 @@ re-solves alone do not bring a second pass: that reading (`indeterminate`, or `f
 `num_bootstrap_confirmation_draws=0` to keep to one pass.
 
 A finding on the high side means the re-solved estimates really do spread further than the
-linearization predicts. Whether the interval then covers less often depends on the design: in
-the validation behind these limits it did not at small sample sizes (`docs/adr/0002`,
-addendum of 2027-01-01), so read `invalid` from this gate as "the linearization the SE is
-built on is measurably off here", and look at where the fitted nuisance parameters sit before
-concluding the interval is too narrow.
+linearization predicts. Whether the interval then covers less often depends on the design
+(`docs/adr/0002`, addendum of 2027-01-01). Across 102 simulated two-cohort designs, the
+deployments this gate failed held most of the intervals that missed wherever intervals
+undercovered. They covered as well as the rest where a nuisance parameter's true value sits
+at a point where the target does not respond to it and the cohort that estimates it is small.
+So read `invalid` from this gate as "the linearization the SE is built on is measurably off
+here", and look at where the fitted nuisance parameters sit before concluding the interval is
+too narrow.
+
+No finding from this gate is not a clearance either. The re-solves share the fit's blind
+spots: a policy parameter resting on a clip usually stays there in the re-solves, and a
+variance estimate that is noisy because there are few subjects looks linear. In both cases
+simulated intervals covered less often than stated and most runs read `certified`.
 
 When some re-solves fail, the lower bound is computed so that leaving them out cannot raise
 it: their linear predictions, which need no solve, stay in the comparison. A high-side finding

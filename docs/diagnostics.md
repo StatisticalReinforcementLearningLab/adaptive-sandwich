@@ -713,6 +713,29 @@ coverage finding: a single pass of 100 draws fails 3.4% and 0.9% there. At n = 1
 failing tier fires on 8 of 20,000 deployments, and on none of 5,000 at n = 5,000. The low-side
 finding held at every size: those intervals cover 99%.
 
+Across 102 two-cohort designs that vary the sample size, the first cohort's share, the true
+policy parameter, the noise and the clip (`docs/adr/0002`, "Across a family of designs"), the
+failing tier follows coverage where coverage is lost. In the designs whose intervals cover
+under 92% it fires on 32% to 50% of deployments, and at n = 1,000 and 4,000 those deployments
+hold 86% of the intervals that miss. In the designs whose intervals cover 94% or more it fires
+on 2.8% (the range of lifejacket 2.1.0 failed 7.7%), and on 0.3% or less outside two kinds:
+a first cohort of 50 subjects or fewer (2.6% to 10.3%), and a true policy parameter at the point
+where the target is flat in it, estimated from a cohort small enough for the second-order term
+to matter (53% in the worst design found, whose intervals cover 96.5%). In such a deployment
+the interval is right only if the true parameter sits at the flat point, which the data at
+hand cannot show. In the same designs with the true parameter moved away from that point, the
+failed intervals cover less the further it is moved: 94.9%, 92.5% and 88.4% with a first
+cohort of 50, and 72.8% and 57.3% in the worst design's family. The low-side finding's
+intervals cover 99% to 100% in every group of designs.
+
+No finding is not a clearance. The comparison cannot show what the re-solves share with the
+fit. A policy parameter past its clip stays past it in most re-solves, so the adjusted SE's
+treating the policy as fixed goes unseen: in the better designs of that family such
+deployments had no finding and covered 84% to 93%. And a variance estimate that is noisy
+because the sample is small looks linear: in a design whose policy is re-fit during the study,
+with 25 subjects, intervals covered 90% to 93% and 92.7% of deployments read `certified`, with
+ratios at 1.01 (`docs/adr/0002`, "Through the package").
+
 The gate judges **each target**: a target with no identified variance (`se_l == 0`), or whose
 ratio has no bound, is listed in `se_ratio_unjudged_targets` (and, under its earlier name, in
 `se_ratio_band_unevaluable_targets`) and disables the *pass*, but it does not disable the
